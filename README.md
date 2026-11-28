@@ -140,7 +140,7 @@ For exact commands, environment variables, firewall rules, upgrades, backups and
 
 ## Documentation map
 
-- [Ansible VPS deployment](ansible/README.md) — provision a remote Ubuntu/Debian VPS and deploy the IP-TLS webhook stack.
+- [Ansible VPS deployment](ansible/README.md) — provision Ubuntu, Debian or Rocky Linux and deploy the IP-TLS webhook stack.
 - [Deployment guide](docs/DEPLOYMENT.md) — prerequisites, fresh install, existing database, single-instance, domain webhook, IP-TLS webhook, upgrades and rollback.
 - [Configuration reference](docs/CONFIGURATION.md) — every supported environment variable, defaults and practical examples.
 - [Operations runbook](docs/OPERATIONS.md) — health checks, logs, backups, restore, secret handling and troubleshooting.
@@ -148,6 +148,123 @@ For exact commands, environment variables, firewall rules, upgrades, backups and
 - [Duplicate detection benchmark](docs/duplicate-detection-benchmark.md) — synthetic benchmark, recall requirements and safe rollout.
 - [Roadmap](docs/ROADMAP.md) — delivered capabilities and remaining work.
 - [Original Phase 1 plan](docs/PHASE1_PLAN.md) — retained as a historical project record.
+
+
+## Automated VPS deployment with Ansible
+
+If you want to run the bot on a remote VPS, the repository includes an Ansible playbook. It turns a clean Linux server into a running Telegram News Bot deployment: installs Docker, configures the host firewall, prepares persistent secrets, runs database migrations and starts the containers.
+
+### Supported remote operating systems
+
+| Server OS | Package manager | Host firewall | Docker source |
+|---|---|---|---|
+| Ubuntu (maintained releases) | APT | UFW | Docker's official APT repository |
+| Debian (maintained releases) | APT | UFW | Docker's official APT repository |
+| Rocky Linux 8, 9 or 10 | DNF | firewalld | Docker's official Rocky Linux RPM repository |
+
+Rocky Linux is supported as a first-class target, not treated as Debian. The playbook uses DNF and firewalld, keeps SELinux enforcing, installs the Docker SELinux policy, labels the persistent PostgreSQL secret for container access and uses a private SELinux relabel for the Nginx configuration mount. See [Docker's Rocky Linux installation guide](https://docs.docker.com/engine/install/rockylinux/).
+
+### What Ansible does on the remote server
+
+~~~mermaid
+flowchart TD
+    A["Your workstation\nAnsible + encrypted Vault"] -->|"SSH / sudo"| B["Remote VPS\nUbuntu / Debian / Rocky Linux"]
+    B --> C["Detect OS and install prerequisites"]
+    C --> D["Install Docker Engine + Compose"]
+    D --> E["Configure host firewall\nSSH from your IP + HTTPS 443"]
+    E --> F["Checkout selected bot revision"]
+    F --> G["Create or preserve DB password secret"]
+    G --> H["Render protected .env"]
+    H --> I["Validate Compose configuration"]
+    I --> J["Start PostgreSQL + Redis"]
+    J --> K["Run Alembic migrations"]
+    K --> L["Build and start services"]
+    L --> M["Bot + worker + Nginx HTTPS"]
+    M --> N["Check health and print service status"]
+~~~
+
+The deployment starts the following services:
+
+- **PostgreSQL 17** — persistent articles, editorial drafts, source state and publication history.
+- **Redis 7** — AOF-persisted shared FSM state for webhook mode.
+- **Telegram bot** — one webhook replica by default, a conservative starting point for a 4 GB VPS.
+- **Ingestion worker** — one dedicated process for scheduled MRC/RSS fetching and persistence.
+- **Nginx** — the only public application ingress, listening on HTTPS TCP 443 and forwarding webhook traffic to the bot over the private Docker network.
+
+Ansible runs Alembic migrations after PostgreSQL is healthy and before it starts the bot and worker. The bot, database and Redis ports are not published to the public host interface.
+
+### Prepare the deployment from your workstation
+
+Ansible runs on your workstation or administration machine. It connects to the VPS over SSH; you do not need to install Ansible on the remote server.
+
+~~~bash
+# Install Ansible Core 2.16+ (Ubuntu/Debian control machine)
+sudo apt update
+sudo apt install -y ansible-core git
+
+# Get the repository and enter the deployment directory
+git clone https://github.com/FilatovEgor/Telegram_news_bot.git
+cd Telegram_news_bot/ansible
+
+# Create your private inventory
+cp inventory/hosts.ini.example inventory/hosts.ini
+~~~
+
+Edit inventory/hosts.ini with your server's public IPv4 address and SSH user:
+
+~~~ini
+[bot]
+telegram-news-vps ansible_host=YOUR_VPS_IPV4 ansible_user=YOUR_SSH_USER ansible_become=true
+~~~
+
+Keep SSH host-key checking enabled. Verify the server fingerprint before accepting it.
+
+### Store credentials safely with Ansible Vault
+
+Create and encrypt your local configuration:
+
+~~~bash
+mkdir -p inventory/group_vars/bot
+cp inventory/group_vars/bot/vault.yml.example inventory/group_vars/bot/vault.yml
+ansible-vault encrypt inventory/group_vars/bot/vault.yml
+ansible-vault edit inventory/group_vars/bot/vault.yml
+~~~
+
+Enter the Telegram bot token, OpenAI API key, administrator IDs, publication channel IDs, the VPS public IPv4 address and your own SSH source IP/CIDR. The real Vault file and inventory are excluded from Git. Never paste tokens, keys or passwords into chat or commit them to the repository.
+
+### Check first, then deploy
+
+~~~bash
+# Verify Ansible can reach the server
+ansible bot -m ping --ask-vault-pass
+
+# Check playbook syntax without changing the VPS
+ansible-playbook deploy.yml --syntax-check
+
+# Provision and deploy
+ansible-playbook deploy.yml --ask-vault-pass --ask-become-pass
+~~~
+
+If your SSH account has passwordless sudo, omit --ask-become-pass.
+
+For a reproducible release, pin the playbook to a reviewed commit instead of deploying a moving branch:
+
+~~~bash
+ansible-playbook deploy.yml --ask-vault-pass --ask-become-pass \
+  -e bot_git_version=REVIEWED_COMMIT_SHA
+~~~
+
+### Understand the important safety decisions
+
+- **SSH lockout prevention:** set ssh_allowed_cidr to your current public IP/CIDR before running. The playbook restricts host SSH access to that source. Keep provider console access available during the first run.
+- **Two firewall layers:** Ansible configures UFW on Ubuntu/Debian or firewalld on Rocky. Configure the VPS provider firewall separately: allow TCP 22 only from your IP and TCP 443 from the internet. Do not expose 80, 8080, 5432 or 6379.
+- **Persistent database password:** on a fresh database volume Ansible generates the PostgreSQL password once and saves it in /opt/telegram-news-bot/secrets/postgres_password.txt. On an existing database, supply its exact current password in Vault as postgres_password before the first run. Replacing the file alone does not rotate a password already stored in PostgreSQL.
+- **Persistent data:** the playbook preserves Docker named volumes and the password file on redeploy. Never use docker compose down -v for a normal update.
+- **Human-controlled publishing:** deployment does not publish news or approve drafts. The Telegram editorial workflow still requires administrator review and explicit confirmation.
+
+The default is **one bot replica + one ingestion worker**. Increase replicas only after measuring memory and load; the VPS still needs capacity for PostgreSQL, Redis, Nginx, the bot and worker.
+
+For the full walkthrough, including Rocky Linux SELinux behavior, exact service checks, logs, updates and troubleshooting, see the [Ansible deployment guide](ansible/README.md). For backups and recovery, see [Operations](docs/OPERATIONS.md).
 
 ## Telegram control deck
 
