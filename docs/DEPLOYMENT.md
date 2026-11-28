@@ -293,3 +293,12 @@ Before switching back to polling, stop webhook services and remove/disable webho
 - [Configuration reference](CONFIGURATION.md)
 - [Operations runbook](OPERATIONS.md)
 - [Project overview](../README.md)
+
+
+## Ansible automation
+
+For repeatable provisioning of a fresh Ubuntu/Debian VPS, the repository includes an Ansible playbook in [\`ansible/\`](../ansible/README.md). It installs Docker Engine and Compose, configures host UFW, checks out a reviewed bot revision, creates or preserves the PostgreSQL password secret, renders a protected \`.env\` from Ansible Vault, applies Alembic migrations, and starts the IP-only HTTPS webhook stack.
+
+Start with the [Ansible deployment instructions](../ansible/README.md). The default is one bot replica plus one ingestion worker, Redis FSM and the included Nginx IP-TLS proxy. Configure the DigitalOcean Cloud Firewall separately; allow SSH only from your administrator IP and TCP 443 publicly. Do not expose 8080, 5432 or 6379.
+
+The playbook is intended for a fresh host/database. If reusing an existing PostgreSQL volume, provide the database's current password in the encrypted vault before the first run. The playbook never rotates an existing database password.
