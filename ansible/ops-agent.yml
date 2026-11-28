@@ -1,0 +1,148 @@
+---
+- name: Install or remove the read-only VPS MCP diagnostics agent
+  hosts: bot
+  become: true
+  gather_facts: true
+
+  vars:
+    ops_agent_state: present
+    ops_agent_user: ops-agent
+    ops_agent_home: /var/lib/ops-agent
+    ops_agent_authorized_keys: []
+
+  pre_tasks:
+    - name: Require a supported operating system
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution in ['Ubuntu', 'Debian', 'Rocky']
+          - ansible_distribution != 'Rocky' or ansible_distribution_major_version in ['8', '9', '10']
+          - ops_agent_state in ['present', 'absent']
+        fail_msg: "Supported targets are maintained Ubuntu/Debian and Rocky Linux 8, 9 or 10."
+
+    - name: Require dedicated gateway public keys when installing
+      ansible.builtin.assert:
+        that:
+          - ops_agent_authorized_keys | length > 0
+          - ops_agent_authorized_keys | select('match', '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp[0-9]+) ') | list | length == ops_agent_authorized_keys | length
+        fail_msg: >-
+          Set ops_agent_authorized_keys to one or more dedicated SSH public keys.
+          Do not reuse a human administrator key.
+      when: ops_agent_state == 'present'
+
+  tasks:
+    - name: Install read-only diagnostics agent
+      when: ops_agent_state == 'present'
+      block:
+        - name: Ensure agent system account exists
+          ansible.builtin.user:
+            name: "{{ ops_agent_user }}"
+            home: "{{ ops_agent_home }}"
+            create_home: true
+            system: true
+            shell: /bin/sh
+            password_lock: true
+            state: present
+
+        - name: Ensure agent library directory exists
+          ansible.builtin.file:
+            path: /usr/local/lib/ops-agent
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+
+        - name: Create agent SSH directory
+          ansible.builtin.file:
+            path: "{{ ops_agent_home }}/.ssh"
+            state: directory
+            owner: "{{ ops_agent_user }}"
+            group: "{{ ops_agent_user }}"
+            mode: "0700"
+
+        - name: Create root-owned agent configuration directory
+          ansible.builtin.file:
+            path: /etc/ops-agent
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+
+        - name: Install MCP stdio server
+          ansible.builtin.copy:
+            src: ../ops_agent/server.py
+            dest: /usr/local/lib/ops-agent/server.py
+            owner: root
+            group: root
+            mode: "0644"
+
+        - name: Install restricted Docker helper
+          ansible.builtin.copy:
+            src: ../ops_agent/docker_helper.py
+            dest: /usr/local/sbin/ops-agent-docker
+            owner: root
+            group: root
+            mode: "0755"
+
+        - name: Install MCP command wrapper
+          ansible.builtin.copy:
+            content: |
+              #!/bin/sh
+              exec /usr/bin/python3 /usr/local/lib/ops-agent/server.py
+            dest: /usr/local/bin/ops-agent-mcp
+            owner: root
+            group: root
+            mode: "0755"
+
+        - name: Allow only the fixed Docker diagnostics helper through sudo
+          ansible.builtin.copy:
+            content: |
+              Defaults:{{ ops_agent_user }} !setenv
+              {{ ops_agent_user }} ALL=(root) NOPASSWD: /usr/local/sbin/ops-agent-docker
+            dest: /etc/sudoers.d/ops-agent
+            owner: root
+            group: root
+            mode: "0440"
+            validate: /usr/sbin/visudo -cf %s
+
+        - name: Install forced-command SSH keys for the gateway
+          ansible.builtin.lineinfile:
+            path: "{{ ops_agent_home }}/.ssh/authorized_keys"
+            create: true
+            owner: "{{ ops_agent_user }}"
+            group: "{{ ops_agent_user }}"
+            mode: "0600"
+            line: 'command="/usr/local/bin/ops-agent-mcp",no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty {{ item }}'
+            state: present
+          loop: "{{ ops_agent_authorized_keys }}"
+
+        - name: Ensure agent home is private
+          ansible.builtin.file:
+            path: "{{ ops_agent_home }}"
+            state: directory
+            owner: "{{ ops_agent_user }}"
+            group: "{{ ops_agent_user }}"
+            mode: "0700"
+
+    - name: Remove read-only diagnostics agent
+      when: ops_agent_state == 'absent'
+      block:
+        - name: Remove agent sudo policy
+          ansible.builtin.file:
+            path: /etc/sudoers.d/ops-agent
+            state: absent
+
+        - name: Remove agent command and helper
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - /usr/local/bin/ops-agent-mcp
+            - /usr/local/sbin/ops-agent-docker
+            - /usr/local/lib/ops-agent
+            - /etc/ops-agent
+
+        - name: Remove dedicated agent account and home
+          ansible.builtin.user:
+            name: "{{ ops_agent_user }}"
+            state: absent
+            remove: true
