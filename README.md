@@ -258,6 +258,33 @@ ansible-playbook deploy.yml --ask-vault-pass --ask-become-pass \
 
 - **SSH lockout prevention:** set ssh_allowed_cidr to your current public IP/CIDR before running. The playbook restricts host SSH access to that source. Keep provider console access available during the first run.
 - **Two firewall layers:** Ansible configures UFW on Ubuntu/Debian or firewalld on Rocky. Configure the VPS provider firewall separately: allow TCP 22 only from your IP and TCP 443 from the internet. Do not expose 80, 8080, 5432 or 6379.
+
+#### What does `ssh_allowed_cidr` mean?
+
+`ssh_allowed_cidr` is the public source IP address or IP range that is allowed to connect to the VPS over SSH (TCP port 22). It is a firewall allowlist, not the VPS address.
+
+For a single administration computer, use its current public IPv4 address followed by `/32`:
+
+```yaml
+ssh_allowed_cidr: "203.0.113.45/32"
+```
+
+Replace the example address with your own public IP. The `/32` suffix means exactly one IPv4 address. A wider range such as `203.0.113.0/24` allows every address in that subnet; avoid broad ranges unless they are genuinely required. In particular, `0.0.0.0/0` allows SSH from anywhere and is not recommended.
+
+To find the correct value, use the computer and network from which you will administer the VPS and check its public IP with a trusted IP-check service, or run:
+
+```bash
+curl -4 https://ifconfig.me
+```
+
+Append `/32` to the returned IPv4 address. If you connect through a VPN, use the VPN's public exit IP. If your ISP changes your public IP, update `ssh_allowed_cidr` and both firewall allowlists before the next connection.
+
+Apply the same restriction in **both** places:
+
+1. The DigitalOcean Cloud Firewall (or your VPS provider's firewall): allow TCP 22 only from your administration IP/CIDR.
+2. The VPS host firewall: the Ansible playbook applies `ssh_allowed_cidr` through UFW on Ubuntu/Debian or firewalld on Rocky Linux.
+
+Keep provider-console access available while applying the restriction so you can recover if the allowlist is incorrect. HTTPS TCP 443 remains publicly reachable for Telegram's webhook; restricting SSH does not mean restricting webhook traffic.
 - **Persistent database password:** on a fresh database volume Ansible generates the PostgreSQL password once and saves it in /opt/telegram-news-bot/secrets/postgres_password.txt. On an existing database, supply its exact current password in Vault as postgres_password before the first run. Replacing the file alone does not rotate a password already stored in PostgreSQL.
 - **Persistent data:** the playbook preserves Docker named volumes and the password file on redeploy. Never use docker compose down -v for a normal update.
 - **Human-controlled publishing:** deployment does not publish news or approve drafts. The Telegram editorial workflow still requires administrator review and explicit confirmation.
