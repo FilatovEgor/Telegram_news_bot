@@ -2,6 +2,7 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
 from app.config import Settings
 from app.database.models import SourceRun
@@ -218,7 +219,7 @@ async def test_ingestion_persists_sources_concurrently_with_configured_limit(mon
 def test_source_persist_concurrency_defaults_and_validation():
     settings = Settings(database_url="postgresql+asyncpg://user:pass@localhost/news")
     assert settings.source_persist_concurrency == 2
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         Settings(
             database_url="postgresql+asyncpg://user:pass@localhost/news",
             source_persist_concurrency=0,
