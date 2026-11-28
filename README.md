@@ -86,7 +86,57 @@ flowchart TD
 
 Do not run polling and webhook transports for the same Telegram bot simultaneously. Do not scale the polling service. The recommended multi-instance stack uses Redis, webhook ingress and a dedicated ingestion worker.
 
-Detailed commands, firewall rules, upgrades, backups and recovery are in [Deployment](docs/DEPLOYMENT.md) and [Operations](docs/OPERATIONS.md).
+### Deployment architecture
+
+The project supports two deployment shapes. Start with the single-instance layout unless you specifically need multiple bot replicas or webhook ingress.
+
+**A. Single-instance polling (default)**
+
+~~~mermaid
+flowchart TB
+    TG["Telegram Bot API"] <-->|"Long polling / send messages"| BOT["Bot container\n(aiogram + FSM + scheduler)"]
+    BOT <-->|"SQLAlchemy"| DB[("PostgreSQL 17\narticles, drafts, audit, sources")]
+    BOT -->|"AI draft / translation requests"| AI["OpenAI API"]
+    BOT -->|"Fetch scheduled feeds"| NEWS["MRC + RSS sources"]
+    BOT -->|"Publish after human confirmation"| TG
+    ADMIN["Administrator\nTelegram control deck"] <-->|"Review, edit, approve, confirm"| TG
+~~~
+
+- One bot container handles Telegram long polling, administrator workflows and scheduled source ingestion.
+- PostgreSQL stores articles, drafts, publication state, source runs and audit data.
+- The bot calls OpenAI when an administrator requests draft generation or translation.
+- No reverse proxy or Redis is required for this default mode. FSM state is in memory and is lost when the bot process restarts.
+
+**B. Multi-instance webhook deployment**
+
+~~~mermaid
+flowchart TB
+    TG["Telegram Bot API"] -->|"HTTPS :443"| PROXY["Trusted reverse proxy\n(Nginx / Traefik / Caddy)"]
+    PROXY -->|"Private Docker network\nPOST /telegram/webhook :8080"| BOTS["Bot replicas\n(webhook handlers + FSM)"]
+    ADMIN["Administrators"] <-->|"Telegram review and publishing workflow"| TG
+    BOTS <-->|"Shared FSM state"| REDIS[("Redis 7\nAOF persistence")]
+    BOTS <-->|"Articles, drafts, audit"| DB[("PostgreSQL 17")]
+    WORKER["Dedicated ingestion worker\n(scheduler + source polling)"] -->|"Fetch"| NEWS["MRC + RSS sources"]
+    WORKER <-->|"Persist articles / source runs"| DB
+    BOTS -->|"Draft / translation requests"| AI["OpenAI API"]
+~~~
+
+- The reverse proxy is the only public application ingress. It terminates trusted HTTPS on port 443 and forwards the webhook path to bot port 8080 over a private Docker network.
+- Bot replicas share Redis-backed FSM state and PostgreSQL. Webhook mode replaces polling; do not leave a polling bot running for the same token.
+- The dedicated worker owns scheduled ingestion. Bot replicas have their ingestion scheduler disabled, preventing every replica from fetching the same feeds.
+- PostgreSQL advisory locks serialize ingestion attempts. Redis AOF preserves shared FSM state across Redis restarts.
+- Publish only proxy port 443 to the host. Keep bot port 8080, PostgreSQL 5432 and Redis 6379 private. The proxy and bot must share a Docker network; see the domain HTTPS example below.
+
+**Which Compose files make up each layout?**
+
+| Role | Compose files |
+|---|---|
+| Single-instance polling | `docker-compose.yml` |
+| Single instance with Redis FSM | `docker-compose.yml` + `docker-compose.redis.yml` |
+| Domain-based webhook | Base + Redis + webhook + worker overlays, plus your trusted proxy service |
+| IP-only webhook | Base + Redis + webhook + worker + `docker-compose.ip-tls.yml` |
+
+For exact commands, environment variables, firewall rules, upgrades, backups and recovery, see [Deployment](docs/DEPLOYMENT.md) and [Operations](docs/OPERATIONS.md).
 
 ## Documentation map
 
