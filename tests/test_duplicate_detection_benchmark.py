@@ -1,4 +1,4 @@
-from scripts.benchmark_duplicate_detection import make_pairs
+from scripts.benchmark_duplicate_detection import make_pairs, python_baseline
 
 
 def test_duplicate_benchmark_pairs_are_deterministic_and_labelled():
@@ -17,3 +17,13 @@ def test_duplicate_benchmark_covers_english_and_russian_headlines():
 
     assert any("Central bank" in pair.candidate for pair in pairs)
     assert any("Центральный банк" in pair.candidate for pair in pairs)
+
+
+def test_python_baseline_uses_the_production_similarity_threshold():
+    pairs = make_pairs(100)
+
+    strict = python_baseline(pairs, similarity_threshold=0.99)
+    normal = python_baseline(pairs, similarity_threshold=0.92)
+
+    assert strict <= normal
+    assert all(0 <= incoming == candidate < len(pairs) for incoming, candidate in normal)

@@ -1,4 +1,4 @@
-"""Benchmark Python title matching against PostgreSQL pg_trgm candidate retrieval.
+"""Benchmark pg_trgm candidate retrieval against the production Python matcher.
 
 Uses an isolated temporary table and deterministic synthetic RU/EN headlines.
 No production article data is read or modified.
@@ -19,7 +19,10 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.config import get_settings
-from app.sources.urls import title_similarity
+from app.sources.urls import normalize_title, normalized_title_similarity
+
+TRIGRAM_THRESHOLDS = (0.1, 0.2, 0.3)
+DEFAULT_TITLE_THRESHOLD = 0.92
 
 
 @dataclass(frozen=True)
@@ -56,7 +59,7 @@ def make_pairs(count: int, seed: int = 417) -> list[Pair]:
                     lambda value: value.replace("new ", "").replace("новые ", ""),
                     lambda value: value.replace("announces", "announced").replace("сохранил", "оставил"),
                     lambda value: value.upper(),
-                    lambda value: re.sub(r"\s+", " ", value),
+                    lambda value: re.sub(r"\\s+", " ", value),
                 ]
             )
             pairs.append(Pair(mutation(base), base, True))
@@ -66,9 +69,37 @@ def make_pairs(count: int, seed: int = 417) -> list[Pair]:
     return pairs
 
 
-async def run(pairs_count: int) -> dict[str, object]:
+def python_baseline(
+    pairs: list[Pair],
+    *,
+    similarity_threshold: float = DEFAULT_TITLE_THRESHOLD,
+) -> set[tuple[int, int]]:
+    """Return paired candidates accepted by the exact production title matcher."""
+    return {
+        (index, index)
+        for index, pair in enumerate(pairs)
+        if normalized_title_similarity(
+            normalize_title(pair.incoming),
+            normalize_title(pair.candidate),
+            similarity_threshold,
+        ) >= similarity_threshold
+    }
+
+
+async def run(
+    pairs_count: int,
+    *,
+    similarity_threshold: float = DEFAULT_TITLE_THRESHOLD,
+) -> dict[str, object]:
     engine = create_async_engine(get_settings().database_url_value)
     pairs = make_pairs(pairs_count)
+    baseline_started = time.perf_counter()
+    python_matches = python_baseline(
+        pairs,
+        similarity_threshold=similarity_threshold,
+    )
+    python_wall_ms = (time.perf_counter() - baseline_started) * 1000
+
     try:
         async with engine.begin() as connection:
             await connection.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
@@ -94,57 +125,53 @@ async def run(pairs_count: int) -> dict[str, object]:
             ))
             await connection.execute(text("ANALYZE duplicate_benchmark"))
 
-            python_start = time.perf_counter()
-            python_cpu_start = time.process_time()
-            python_matches = {
-                (incoming_index, candidate_index)
-                for incoming_index, incoming in enumerate(pairs)
-                for candidate_index, candidate in enumerate(pairs)
-                if title_similarity(incoming.incoming, candidate.candidate) >= 0.92
-            }
-            python_wall_ms = (time.perf_counter() - python_start) * 1000
-            python_cpu_ms = (time.process_time() - python_cpu_start) * 1000
-
-            # LATERAL passes each incoming headline as a query parameter so the
-            # inner lookup can use the GIN index instead of comparing two columns.
-            pg_start = time.perf_counter()
-            pg_cpu_start = time.process_time()
-            rows = (
+            incoming_titles = [pair.incoming for pair in pairs]
+            results: dict[str, object] = {}
+            total_possible = len(pairs) * len(pairs)
+            for trigram_threshold in TRIGRAM_THRESHOLDS:
                 await connection.execute(
-                    text("""
-                        WITH inputs AS (
-                            SELECT title, ordinality::integer AS input_id
-                            FROM unnest(CAST(:incoming_titles AS text[]))
-                                 WITH ORDINALITY AS item(title, ordinality)
-                        )
-                        SELECT inputs.input_id, candidates.pair_id
-                        FROM inputs
-                        CROSS JOIN LATERAL (
-                            SELECT pair_id
-                            FROM duplicate_benchmark
-                            WHERE lower(candidate_title) % lower(inputs.title)
-                        ) AS candidates
-                    """),
-                    {"incoming_titles": [pair.incoming for pair in pairs]},
+                    text("SELECT set_config('pg_trgm.similarity_threshold', :value, true)"),
+                    {"value": str(trigram_threshold)},
                 )
-            ).all()
-            pg_wall_ms = (time.perf_counter() - pg_start) * 1000
-            pg_cpu_ms = (time.process_time() - pg_cpu_start) * 1000
-            retrieved = {(row.input_id - 1, row.pair_id) for row in rows}
-            expected = {
-                (index, index)
-                for index, pair in enumerate(pairs)
-                if pair.is_duplicate
-            }
-            python_expected = {
-                (index, index)
-                for index, pair in enumerate(pairs)
-                if pair.is_duplicate
-            }
-            python_true_positives = python_matches & python_expected
-            candidate_true_positives = expected & retrieved
-            candidate_recall = (
-                len(candidate_true_positives) / len(expected) if expected else 1.0
+                query_started = time.perf_counter()
+                rows = (
+                    await connection.execute(
+                        text("""
+                            WITH inputs AS (
+                                SELECT title, ordinality::integer AS input_id
+                                FROM unnest(CAST(:incoming_titles AS text[]))
+                                     WITH ORDINALITY AS item(title, ordinality)
+                            )
+                            SELECT inputs.input_id, candidates.pair_id
+                            FROM inputs
+                            CROSS JOIN LATERAL (
+                                SELECT pair_id
+                                FROM duplicate_benchmark
+                                WHERE lower(candidate_title) % lower(inputs.title)
+                            ) AS candidates
+                        """),
+                        {"incoming_titles": incoming_titles},
+                    )
+                ).all()
+                query_wall_ms = (time.perf_counter() - query_started) * 1000
+                retrieved = {(row.input_id - 1, row.pair_id) for row in rows}
+                true_positives = python_matches & retrieved
+                recall = (
+                    len(true_positives) / len(python_matches)
+                    if python_matches else 1.0
+                )
+                results[str(trigram_threshold)] = {
+                    "query_wall_ms": round(query_wall_ms, 3),
+                    "retrieved_candidates": len(retrieved),
+                    "python_match_pairs": len(python_matches),
+                    "python_match_recall": round(recall, 4),
+                    "candidate_reduction_pct": round(
+                        (1 - len(retrieved) / total_possible) * 100, 2
+                    ) if total_possible else 0.0,
+                }
+
+            await connection.execute(
+                text("SELECT set_config('pg_trgm.similarity_threshold', '0.1', true)")
             )
             explain = (
                 await connection.execute(
@@ -158,32 +185,20 @@ async def run(pairs_count: int) -> dict[str, object]:
             ).scalar_one()
             return {
                 "pairs": len(pairs),
-                "labelled_duplicates": len(expected),
-                "python": {
+                "labelled_duplicate_pairs": sum(pair.is_duplicate for pair in pairs),
+                "python_match_threshold": similarity_threshold,
+                "python_baseline": {
                     "wall_ms": round(python_wall_ms, 3),
-                    "cpu_ms": round(python_cpu_ms, 3),
-                    "candidate_comparisons": len(pairs) * len(pairs),
-                    "matches": len(python_matches),
-                    "precision": round(
-                        len(python_true_positives) / len(python_matches), 4
-                    ) if python_matches else 1.0,
-                    "recall": round(
-                        len(python_true_positives) / len(python_expected), 4
-                    ) if python_expected else 1.0,
+                    "accepted_pairs": len(python_matches),
+                    "candidate_comparisons": len(pairs),
                 },
-                "pg_trgm_prefilter": {
-                    "wall_ms": round(pg_wall_ms, 3),
-                    "client_cpu_ms": round(pg_cpu_ms, 3),
-                    "candidates": len(retrieved),
-                    "candidate_recall": round(candidate_recall, 4),
-                    "candidate_reduction_pct": round(
-                        (1 - len(retrieved) / (len(pairs) * len(pairs))) * 100, 2
-                    ) if pairs else 0.0,
-                    "explain_analyze": explain,
-                },
+                "pg_trgm_prefilter": results,
+                "explain_analyze_at_trigram_threshold_0_1": explain,
                 "note": (
-                    "Synthetic headline labels are generated, not human-reviewed production truth. "
-                    "pg_trgm is a broad candidate prefilter, not a replacement for SequenceMatcher."
+                    "Recall is measured against the production normalized-title matcher "
+                    "for each labelled incoming/candidate pair. Synthetic labels are not "
+                    "human-reviewed production truth. pg_trgm remains a candidate prefilter, "
+                    "not a replacement for Python verification."
                 ),
             }
     finally:
@@ -193,10 +208,22 @@ async def run(pairs_count: int) -> dict[str, object]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pairs", type=int, default=5000)
+    parser.add_argument(
+        "--similarity-threshold",
+        type=float,
+        default=DEFAULT_TITLE_THRESHOLD,
+        help="Production Python title-similarity threshold (default: 0.92)",
+    )
     args = parser.parse_args()
     if args.pairs < 1:
         parser.error("--pairs must be positive")
-    print(json.dumps(asyncio.run(run(args.pairs)), ensure_ascii=False, indent=2))
+    if not 0 < args.similarity_threshold <= 1:
+        parser.error("--similarity-threshold must be in (0, 1]")
+    print(json.dumps(
+        asyncio.run(run(args.pairs, similarity_threshold=args.similarity_threshold)),
+        ensure_ascii=False,
+        indent=2,
+    ))
 
 
 if __name__ == "__main__":
