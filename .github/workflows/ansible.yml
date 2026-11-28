@@ -1,0 +1,25 @@
+name: Ansible syntax
+on:
+  pull_request:
+    paths:
+      - "ansible/**"
+      - ".github/workflows/ansible.yml"
+  push:
+    branches: [main, develop]
+    paths:
+      - "ansible/**"
+      - ".github/workflows/ansible.yml"
+
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install Ansible Core
+        run: pip install ansible-core
+      - name: Check playbook syntax
+        working-directory: ansible
+        run: ansible-playbook -i inventory/hosts.ini.example deploy.yml --syntax-check
