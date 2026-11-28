@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
 
 
 class Settings(BaseSettings):
@@ -19,6 +20,7 @@ class Settings(BaseSettings):
     admin_ids: str = ""
     drop_pending_updates: bool = False
     database_url: SecretStr
+    postgres_password_file: str | None = None
 
     fsm_storage: Literal["memory", "redis"] = "memory"
     redis_url: SecretStr | None = None
@@ -304,7 +306,16 @@ class Settings(BaseSettings):
 
     @property
     def database_url_value(self) -> str:
-        return self.database_url.get_secret_value()
+        url = make_url(self.database_url.get_secret_value())
+        if self.postgres_password_file is not None:
+            try:
+                password = Path(self.postgres_password_file).read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                raise ValueError("POSTGRES_PASSWORD_FILE must point to a readable secret file") from exc
+            if not password:
+                raise ValueError("POSTGRES_PASSWORD_FILE must not be empty")
+            url = url.set(password=password)
+        return url.render_as_string(hide_password=False)
 
     @property
     def redis_url_value(self) -> str | None:
