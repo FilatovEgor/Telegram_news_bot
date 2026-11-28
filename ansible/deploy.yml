@@ -1,5 +1,5 @@
 ---
-- name: Deploy Telegram News Bot on a fresh Ubuntu/Debian VPS
+- name: Deploy Telegram News Bot on Ubuntu, Debian or Rocky Linux
   hosts: bot
   become: true
   gather_facts: true
@@ -9,7 +9,6 @@
     bot_git_version: "develop"
     bot_deploy_dir: "/opt/telegram-news-bot"
     bot_replicas: 1
-    docker_repo_distribution: "{{ 'ubuntu' if ansible_distribution == 'Ubuntu' else 'debian' }}"
     compose_argv:
       - docker
       - compose
@@ -23,13 +22,18 @@
       - docker-compose.worker.yml
       - -f
       - docker-compose.ip-tls.yml
+    ssh_firewall_family: "{{ 'ipv6' if ':' in ssh_allowed_cidr else 'ipv4' }}"
 
   pre_tasks:
-    - name: Require a supported Linux distribution
+    - name: Require a supported operating system
       ansible.builtin.assert:
         that:
-          - ansible_distribution in ['Ubuntu', 'Debian']
-        fail_msg: "This playbook supports Ubuntu and Debian only."
+          - ansible_distribution in ['Ubuntu', 'Debian', 'Rocky']
+          - ansible_distribution != 'Rocky' or ansible_distribution_major_version in ['8', '9', '10']
+        fail_msg: >-
+          Supported targets are maintained Ubuntu and Debian releases, plus
+          Rocky Linux 8, 9 and 10. Detected {{ ansible_distribution }}
+          {{ ansible_distribution_version }}.
 
     - name: Validate deployment and firewall variables
       ansible.builtin.assert:
@@ -43,11 +47,11 @@
           - "'REPLACE_' not in telegram_bot_token"
           - "'REPLACE_' not in openai_api_key"
         fail_msg: >-
-          Configure the encrypted inventory/group_vars/bot/vault.yml first.
+          Configure inventory/group_vars/bot/vault.yml first.
           Set the Droplet IPv4 and your SSH source CIDR; do not use example values.
 
   tasks:
-    - name: Install host prerequisites
+    - name: Install Ubuntu and Debian host prerequisites
       ansible.builtin.apt:
         name:
           - ca-certificates
@@ -59,6 +63,22 @@
         state: present
         update_cache: true
         cache_valid_time: 3600
+      when: ansible_distribution in ['Ubuntu', 'Debian']
+
+    - name: Install Rocky Linux host prerequisites and SELinux container policy
+      ansible.builtin.dnf:
+        name:
+          - ca-certificates
+          - curl
+          - git
+          - openssl
+          - firewalld
+          - dnf-plugins-core
+          - container-selinux
+          - policycoreutils-python-utils
+        state: present
+        update_cache: true
+      when: ansible_distribution == 'Rocky'
 
     - name: Ensure Docker apt keyring directory exists
       ansible.builtin.file:
@@ -67,32 +87,46 @@
         owner: root
         group: root
         mode: "0755"
+      when: ansible_distribution in ['Ubuntu', 'Debian']
 
-    - name: Download Docker's official repository signing key
+    - name: Download Docker's official apt repository signing key
       ansible.builtin.get_url:
-        url: "https://download.docker.com/linux/{{ docker_repo_distribution }}/gpg"
+        url: "https://download.docker.com/linux/{{ 'ubuntu' if ansible_distribution == 'Ubuntu' else 'debian' }}/gpg"
         dest: /etc/apt/keyrings/docker.asc
         owner: root
         group: root
         mode: "0644"
+      when: ansible_distribution in ['Ubuntu', 'Debian']
 
     - name: Detect Debian package architecture
       ansible.builtin.command: dpkg --print-architecture
       register: docker_architecture
       changed_when: false
+      when: ansible_distribution in ['Ubuntu', 'Debian']
 
-    - name: Configure the official Docker apt repository
+    - name: Configure Docker apt repository
       ansible.builtin.apt_repository:
         repo: >-
           deb [arch={{ docker_architecture.stdout }}
           signed-by=/etc/apt/keyrings/docker.asc]
-          https://download.docker.com/linux/{{ docker_repo_distribution }}
+          https://download.docker.com/linux/{{ 'ubuntu' if ansible_distribution == 'Ubuntu' else 'debian' }}
           {{ ansible_distribution_release }} stable
         filename: docker
         state: present
         update_cache: true
+      when: ansible_distribution in ['Ubuntu', 'Debian']
 
-    - name: Install Docker Engine and Compose plugin
+    - name: Configure Docker's official Rocky Linux repository
+      ansible.builtin.command:
+        argv:
+          - dnf
+          - config-manager
+          - --add-repo
+          - https://download.docker.com/linux/rocky/docker-ce.repo
+        creates: /etc/yum.repos.d/docker-ce.repo
+      when: ansible_distribution == 'Rocky'
+
+    - name: Install Docker Engine and Compose plugin on Ubuntu and Debian
       ansible.builtin.apt:
         name:
           - docker-ce
@@ -102,6 +136,19 @@
           - docker-compose-plugin
         state: present
         update_cache: true
+      when: ansible_distribution in ['Ubuntu', 'Debian']
+
+    - name: Install Docker Engine and Compose plugin on Rocky Linux
+      ansible.builtin.dnf:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        state: present
+        update_cache: true
+      when: ansible_distribution == 'Rocky'
 
     - name: Enable and start Docker
       ansible.builtin.systemd:
@@ -109,14 +156,62 @@
         enabled: true
         state: started
 
-    - name: Set safe UFW defaults
+    - name: Enable firewalld on Rocky Linux
+      ansible.builtin.systemd:
+        name: firewalld
+        enabled: true
+        state: started
+      when: ansible_distribution == 'Rocky'
+
+    - name: Set Rocky Linux firewalld default zone to public
+      ansible.builtin.command: firewall-cmd --set-default-zone=public
+      register: firewalld_zone
+      changed_when: "'ZONE_ALREADY_SET' not in firewalld_zone.stderr"
+      when: ansible_distribution == 'Rocky'
+
+    - name: Add restricted SSH rich rule to Rocky Linux firewall
+      ansible.builtin.command:
+        argv:
+          - firewall-cmd
+          - --permanent
+          - --zone=public
+          - --add-rich-rule
+          - 'rule family="{{ ssh_firewall_family }}" source address="{{ ssh_allowed_cidr }}" port port="{{ ansible_port | default(22) }}" protocol="tcp" accept'
+      changed_when: false
+      when: ansible_distribution == 'Rocky'
+
+    - name: Check whether broad SSH service is enabled in the Rocky public zone
+      ansible.builtin.command: firewall-cmd --permanent --zone=public --query-service=ssh
+      register: firewalld_ssh_service
+      changed_when: false
+      failed_when: false
+      when: ansible_distribution == 'Rocky'
+
+    - name: Remove unrestricted SSH service from the Rocky public zone
+      ansible.builtin.command: firewall-cmd --permanent --zone=public --remove-service=ssh
+      when:
+        - ansible_distribution == 'Rocky'
+        - firewalld_ssh_service.rc == 0
+
+    - name: Allow HTTPS in the Rocky public zone
+      ansible.builtin.command: firewall-cmd --permanent --zone=public --add-port=443/tcp
+      changed_when: false
+      when: ansible_distribution == 'Rocky'
+
+    - name: Reload Rocky Linux firewall rules
+      ansible.builtin.command: firewall-cmd --reload
+      changed_when: false
+      when: ansible_distribution == 'Rocky'
+
+    - name: Set safe UFW defaults on Ubuntu and Debian
       ansible.builtin.command: "{{ item }}"
       loop:
         - ufw default deny incoming
         - ufw default allow outgoing
       changed_when: false
+      when: ansible_distribution in ['Ubuntu', 'Debian']
 
-    - name: Allow SSH only from the configured administrator CIDR
+    - name: Allow SSH only from the configured administrator CIDR on Ubuntu and Debian
       ansible.builtin.command:
         argv:
           - ufw
@@ -129,18 +224,18 @@
           - "{{ ansible_port | default(22) | string }}"
           - proto
           - tcp
-      register: ufw_ssh
-      changed_when: "'Skipping adding existing rule' not in ufw_ssh.stdout"
+      changed_when: false
+      when: ansible_distribution in ['Ubuntu', 'Debian']
 
-    - name: Allow the HTTPS webhook reverse proxy
+    - name: Allow HTTPS webhook traffic on Ubuntu and Debian
       ansible.builtin.command: ufw allow 443/tcp
-      register: ufw_https
-      changed_when: "'Skipping adding existing rule' not in ufw_https.stdout"
+      changed_when: false
+      when: ansible_distribution in ['Ubuntu', 'Debian']
 
-    - name: Enable UFW
+    - name: Enable UFW on Ubuntu and Debian
       ansible.builtin.command: ufw --force enable
-      register: ufw_enable
-      changed_when: "'Firewall is active' not in ufw_enable.stdout"
+      changed_when: false
+      when: ansible_distribution in ['Ubuntu', 'Debian']
 
     - name: Create the application directory
       ansible.builtin.file:
@@ -202,6 +297,24 @@
         owner: root
         group: root
         mode: "0644"
+
+    - name: Persist SELinux label for the PostgreSQL secret on Rocky Linux
+      ansible.builtin.command:
+        argv:
+          - /bin/sh
+          - -c
+          - "semanage fcontext -a -t container_file_t '{{ bot_deploy_dir }}/secrets/postgres_password.txt' 2>/dev/null || semanage fcontext -m -t container_file_t '{{ bot_deploy_dir }}/secrets/postgres_password.txt'"
+      changed_when: false
+      when: ansible_distribution == 'Rocky'
+
+    - name: Apply SELinux label to the PostgreSQL secret on Rocky Linux
+      ansible.builtin.command:
+        argv:
+          - restorecon
+          - -v
+          - "{{ bot_deploy_dir }}/secrets/postgres_password.txt"
+      changed_when: false
+      when: ansible_distribution == 'Rocky'
 
     - name: Render protected application environment file
       ansible.builtin.template:
@@ -272,10 +385,10 @@
         var: compose_status.stdout_lines
 
   post_tasks:
-    - name: Remind operator to configure the DigitalOcean Cloud Firewall
+    - name: Remind operator to configure the cloud firewall
       ansible.builtin.debug:
         msg:
-          - "Host UFW allows SSH from {{ ssh_allowed_cidr }} and HTTPS 443."
-          - "Also configure the DigitalOcean Cloud Firewall: allow SSH from the same CIDR and TCP 443 from the internet."
+          - "Host firewall allows SSH from {{ ssh_allowed_cidr }} and HTTPS 443."
+          - "Also configure the cloud firewall: allow SSH from the same CIDR and TCP 443 from the internet."
           - "Do not expose TCP 8080, 5432 or 6379. The Compose stack publishes only proxy TCP 443."
           - "The PostgreSQL password file is persistent; do not regenerate it on redeploy."

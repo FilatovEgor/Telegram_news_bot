@@ -302,3 +302,14 @@ For repeatable provisioning of a fresh Ubuntu/Debian VPS, the repository include
 Start with the [Ansible deployment instructions](../ansible/README.md). The default is one bot replica plus one ingestion worker, Redis FSM and the included Nginx IP-TLS proxy. Configure the DigitalOcean Cloud Firewall separately; allow SSH only from your administrator IP and TCP 443 publicly. Do not expose 8080, 5432 or 6379.
 
 The playbook is intended for a fresh host/database. If reusing an existing PostgreSQL volume, provide the database's current password in the encrypted vault before the first run. The playbook never rotates an existing database password.
+
+
+## Ansible provisioning for a remote VPS
+
+The repository includes an Ansible playbook for provisioning and deploying the IP-only HTTPS webhook stack. Supported remote operating systems are maintained Ubuntu and Debian releases, plus Rocky Linux 8, 9 and 10. The playbook selects APT/UFW on Ubuntu and Debian, or DNF/firewalld on Rocky Linux. Rocky Linux keeps SELinux enforcing; the playbook installs the Docker SELinux policy and labels the host-backed PostgreSQL secret for container access.
+
+Start with the [Ansible deployment guide](../ansible/README.md), which explains inventory, encrypted credentials, preflight checks, firewall lockout prevention, the first deployment, health checks and safe updates. The [main README](../README.md#automated-vps-deployment-with-ansible) also contains the deployment flow diagram and a concise walkthrough.
+
+Ansible runs from your workstation and connects over SSH. It does not configure the cloud-provider firewall: allow SSH only from your administrator IP/CIDR and HTTPS TCP 443 publicly. Do not expose bot 8080, PostgreSQL 5432 or Redis 6379.
+
+The default deployment is one bot replica and one dedicated ingestion worker. For a fresh database volume, Ansible generates and preserves the PostgreSQL password file. If reusing an initialized database, supply its exact current password in the encrypted Vault before running the playbook. The playbook does not rotate existing database credentials.
