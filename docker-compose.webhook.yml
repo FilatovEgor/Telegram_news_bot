@@ -14,12 +14,12 @@ services:
       WEBHOOK_BASE_URL: ${WEBHOOK_BASE_URL:?Set WEBHOOK_BASE_URL in .env}
       # Explicit WEBHOOK_SECRET_TOKEN remains supported as an override.
       WEBHOOK_SECRET_TOKEN: ${WEBHOOK_SECRET_TOKEN:-}
-      WEBHOOK_SECRET_TOKEN_FILE: /run/secrets/webhook_token
+      WEBHOOK_SECRET_TOKEN_FILE: /run/webhook-secrets/webhook_token
       WEBHOOK_HOST: 0.0.0.0
       WEBHOOK_PORT: 8080
       DROP_PENDING_UPDATES: "false"
     volumes:
-      - webhook_secret:/run/secrets:ro
+      - webhook_secret:/run/webhook-secrets:ro
     expose:
       - "8080"
     depends_on:
