@@ -230,15 +230,20 @@ class IngestionService:
         checked = discovered = created = duplicates = failures = 0
         fetched_sources = await self._fetch_sources(limit)
 
-        # Fetches run concurrently, but persistence remains sequential per source.
-        # Every chunk has its own transaction; no AsyncSession is shared.
-        for adapter, fetched in zip(self._sources, fetched_sources, strict=True):
-            checked += 1
+        # Persist sources concurrently with an explicit cap. Each source and each
+        # chunk owns its own AsyncSession/transaction; sessions are never shared.
+        persist_concurrency = (
+            self._settings.source_persist_concurrency if self._settings else 2
+        )
+        persist_semaphore = asyncio.Semaphore(persist_concurrency)
+
+        async def persist_source(
+            adapter: NewsSourceAdapter,
+            fetched: _FetchedSource,
+        ) -> tuple[int, int, int]:
             fetch_result = fetched.result
-            discovered += fetch_result.fetched_count
             source_created = source_duplicates = 0
             persistence_error: Exception | None = None
-
             if fetched.error is None:
                 batch_size = self._persist_batch_size()
                 for offset in range(0, len(fetch_result.articles), batch_size):
@@ -266,14 +271,32 @@ class IngestionService:
                 duplicates=source_duplicates,
                 persistence_error=persistence_error,
             )
-            created += source_created
-            duplicates += source_duplicates
-            failures += fetch_result.failed_count
+            failures = fetch_result.failed_count
             if fetched.error is not None or persistence_error is not None:
                 failures += max(
                     1 if fetched.error is not None else 0,
                     1 if persistence_error is not None else 0,
                 )
+            return source_created, source_duplicates, failures
+
+        async def persist_limited(
+            adapter: NewsSourceAdapter,
+            fetched: _FetchedSource,
+        ) -> tuple[int, int, int]:
+            async with persist_semaphore:
+                return await persist_source(adapter, fetched)
+
+        persisted = await asyncio.gather(
+            *(
+                persist_limited(adapter, fetched)
+                for adapter, fetched in zip(self._sources, fetched_sources, strict=True)
+            )
+        )
+        checked = len(fetched_sources)
+        discovered = sum(item.result.fetched_count for item in fetched_sources)
+        created = sum(item[0] for item in persisted)
+        duplicates = sum(item[1] for item in persisted)
+        failures = sum(item[2] for item in persisted)
 
         result = IngestionResult(checked, discovered, created, duplicates, failures)
         logger.info(
