@@ -5,7 +5,9 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-newsbot}
       POSTGRES_USER: ${POSTGRES_USER:-newsbot}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -18,6 +20,10 @@ services:
     profiles: ["migration"]
     restart: "no"
     env_file: [.env]
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
     depends_on:
       db:
         condition: service_healthy
@@ -26,8 +32,15 @@ services:
     build: .
     restart: unless-stopped
     env_file: [.env]
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
     depends_on:
       db:
         condition: service_healthy
 volumes:
   postgres_data:
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password.txt

@@ -19,13 +19,13 @@ services:
       WEBHOOK_CERTIFICATE_PATH: /run/webhook-certificate/telegram-webhook-public.pem
       # Explicit WEBHOOK_SECRET_TOKEN remains supported as an override.
       WEBHOOK_SECRET_TOKEN: ${WEBHOOK_SECRET_TOKEN:-}
-      WEBHOOK_SECRET_TOKEN_FILE: /run/secrets/webhook_token
+      WEBHOOK_SECRET_TOKEN_FILE: /run/webhook-secrets/webhook_token
       WEBHOOK_HOST: 0.0.0.0
       WEBHOOK_PORT: 8080
       DROP_PENDING_UPDATES: "false"
     volumes:
       - webhook_public_cert:/run/webhook-certificate:ro
-      - webhook_secret:/run/secrets:ro
+      - webhook_secret:/run/webhook-secrets:ro
     expose:
       - "8080"
     depends_on:

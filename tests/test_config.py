@@ -1,5 +1,6 @@
 import pytest
 from pydantic import ValidationError
+from sqlalchemy.engine import make_url
 
 from app.config import Settings
 
@@ -351,3 +352,48 @@ def test_missing_webhook_secret_file_fails_with_safe_error(tmp_path):
             webhook_base_url="https://news.example.com",
             webhook_secret_token_file=str(tmp_path / "missing"),
         )
+
+
+def test_database_password_is_loaded_from_persistent_secret_file(tmp_path):
+    password_file = tmp_path / "postgres_password"
+    password_file.write_text("p@ss:/word?with#reserved\n", encoding="utf-8")
+    settings = Settings(
+        database_url="postgresql+asyncpg://newsbot@localhost/news",
+        postgres_password_file=str(password_file),
+    )
+    url = make_url(settings.database_url_value)
+    assert url.username == "newsbot"
+    assert url.password == "p@ss:/word?with#reserved"
+    assert url.host == "localhost"
+    assert url.database == "news"
+
+
+def test_database_password_file_overrides_url_password(tmp_path):
+    password_file = tmp_path / "postgres_password"
+    password_file.write_text("persistent-secret\n", encoding="utf-8")
+    settings = Settings(
+        database_url="postgresql+asyncpg://newsbot:stale-password@localhost/news",
+        postgres_password_file=str(password_file),
+    )
+    assert make_url(settings.database_url_value).password == "persistent-secret"
+
+
+@pytest.mark.parametrize("contents", ["", "   \n"])
+def test_empty_database_password_file_is_rejected(tmp_path, contents):
+    password_file = tmp_path / "postgres_password"
+    password_file.write_text(contents, encoding="utf-8")
+    settings = Settings(
+        database_url="postgresql+asyncpg://newsbot@localhost/news",
+        postgres_password_file=str(password_file),
+    )
+    with pytest.raises(ValueError, match="must not be empty"):
+        _ = settings.database_url_value
+
+
+def test_missing_database_password_file_has_safe_error(tmp_path):
+    settings = Settings(
+        database_url="postgresql+asyncpg://newsbot@localhost/news",
+        postgres_password_file=str(tmp_path / "missing"),
+    )
+    with pytest.raises(ValueError, match="POSTGRES_PASSWORD_FILE"):
+        _ = settings.database_url_value

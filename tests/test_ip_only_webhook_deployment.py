@@ -36,8 +36,8 @@ def test_webhook_secret_is_generated_once_and_shared_read_only_with_bot():
     generator = (ROOT / "deploy/webhook-secret/generate-secret.sh").read_text(encoding="utf-8")
 
     assert "webhook_secret:/run/secrets" in compose
-    assert "webhook_secret:/run/secrets:ro" in compose
-    assert "WEBHOOK_SECRET_TOKEN_FILE: /run/secrets/webhook_token" in compose
+    assert "webhook_secret:/run/webhook-secrets:ro" in compose
+    assert "WEBHOOK_SECRET_TOKEN_FILE: /run/webhook-secrets/webhook_token" in compose
     assert "service_completed_successfully" in compose
     assert 'openssl rand -hex 32' in generator
     assert 'if [ ! -s "$SECRET_FILE" ]' in generator
@@ -47,5 +47,5 @@ def test_webhook_secret_is_generated_once_and_shared_read_only_with_bot():
 def test_ip_tls_compose_keeps_secret_file_available_to_bot():
     compose = (ROOT / "docker-compose.ip-tls.yml").read_text(encoding="utf-8")
 
-    assert "webhook_secret:/run/secrets:ro" in compose
-    assert "WEBHOOK_SECRET_TOKEN_FILE: /run/secrets/webhook_token" in compose
+    assert "webhook_secret:/run/webhook-secrets:ro" in compose
+    assert "WEBHOOK_SECRET_TOKEN_FILE: /run/webhook-secrets/webhook_token" in compose
