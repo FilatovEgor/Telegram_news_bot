@@ -141,6 +141,7 @@ For exact commands, environment variables, firewall rules, upgrades, backups and
 ## Documentation map
 
 - [Ansible VPS deployment](ansible/README.md) — provision Ubuntu, Debian or Rocky Linux and deploy the IP-TLS webhook stack.
+- [Read-only VPS diagnostics agent](docs/REMOTE_MANAGEMENT.md) — install and operate the restricted SSH/MCP diagnostics process.
 - [Deployment guide](docs/DEPLOYMENT.md) — prerequisites, fresh install, existing database, single-instance, domain webhook, IP-TLS webhook, upgrades and rollback.
 - [Configuration reference](docs/CONFIGURATION.md) — every supported environment variable, defaults and practical examples.
 - [Operations runbook](docs/OPERATIONS.md) — health checks, logs, backups, restore, secret handling and troubleshooting.
@@ -258,6 +259,33 @@ ansible-playbook deploy.yml --ask-vault-pass --ask-become-pass \
 
 - **SSH lockout prevention:** set ssh_allowed_cidr to your current public IP/CIDR before running. The playbook restricts host SSH access to that source. Keep provider console access available during the first run.
 - **Two firewall layers:** Ansible configures UFW on Ubuntu/Debian or firewalld on Rocky. Configure the VPS provider firewall separately: allow TCP 22 only from your IP and TCP 443 from the internet. Do not expose 80, 8080, 5432 or 6379.
+
+#### What does `ssh_allowed_cidr` mean?
+
+`ssh_allowed_cidr` is the public source IP address or IP range that is allowed to connect to the VPS over SSH (TCP port 22). It is a firewall allowlist, not the VPS address.
+
+For a single administration computer, use its current public IPv4 address followed by `/32`:
+
+```yaml
+ssh_allowed_cidr: "203.0.113.45/32"
+```
+
+Replace the example address with your own public IP. The `/32` suffix means exactly one IPv4 address. A wider range such as `203.0.113.0/24` allows every address in that subnet; avoid broad ranges unless they are genuinely required. In particular, `0.0.0.0/0` allows SSH from anywhere and is not recommended.
+
+To find the correct value, use the computer and network from which you will administer the VPS and check its public IP with a trusted IP-check service, or run:
+
+```bash
+curl -4 https://ifconfig.me
+```
+
+Append `/32` to the returned IPv4 address. If you connect through a VPN, use the VPN's public exit IP. If your ISP changes your public IP, update `ssh_allowed_cidr` and both firewall allowlists before the next connection.
+
+Apply the same restriction in **both** places:
+
+1. The DigitalOcean Cloud Firewall (or your VPS provider's firewall): allow TCP 22 only from your administration IP/CIDR.
+2. The VPS host firewall: the Ansible playbook applies `ssh_allowed_cidr` through UFW on Ubuntu/Debian or firewalld on Rocky Linux.
+
+Keep provider-console access available while applying the restriction so you can recover if the allowlist is incorrect. HTTPS TCP 443 remains publicly reachable for Telegram's webhook; restricting SSH does not mean restricting webhook traffic.
 - **Persistent database password:** on a fresh database volume Ansible generates the PostgreSQL password once and saves it in /opt/telegram-news-bot/secrets/postgres_password.txt. On an existing database, supply its exact current password in Vault as postgres_password before the first run. Replacing the file alone does not rotate a password already stored in PostgreSQL.
 - **Persistent data:** the playbook preserves Docker named volumes and the password file on redeploy. Never use docker compose down -v for a normal update.
 - **Human-controlled publishing:** deployment does not publish news or approve drafts. The Telegram editorial workflow still requires administrator review and explicit confirmation.
@@ -265,6 +293,80 @@ ansible-playbook deploy.yml --ask-vault-pass --ask-become-pass \
 The default is **one bot replica + one ingestion worker**. Increase replicas only after measuring memory and load; the VPS still needs capacity for PostgreSQL, Redis, Nginx, the bot and worker.
 
 For the full walkthrough, including Rocky Linux SELinux behavior, exact service checks, logs, updates and troubleshooting, see the [Ansible deployment guide](ansible/README.md). For backups and recovery, see [Operations](docs/OPERATIONS.md).
+
+## Read-only remote VPS diagnostics agent
+
+The optional `ops_agent` provides a narrowly scoped diagnostics interface for an already deployed VPS. It runs on demand over the existing SSH connection as a dedicated locked `ops-agent` account. It is not a daemon, does not open another network port and does not provide a general-purpose remote shell.
+
+### Architecture
+
+```text
+MCP client / ChatGPT
+        |
+        | separately configured authenticated SSH-to-MCP bridge
+        v
+Dedicated SSH key (forced command; no shell, PTY or forwarding)
+        |
+        | existing SSH :22, restricted by firewall
+        v
+VPS: ops-agent -> ops-agent-mcp
+        |                    |
+        | read-only host     | one narrowly scoped sudo helper
+        | diagnostics        v
+        |              root-owned Docker helper
+        |                    |
+        v                    v
+   /proc, disk,       fixed Compose project:
+   systemd            /opt/telegram-news-bot
+```
+
+### Available diagnostics
+
+| MCP tool | What it reports | Guardrails |
+|---|---|---|
+| `host_summary` | Hostname, uptime, load, memory and root filesystem usage | No process list, network addresses, mounts or environment |
+| `service_status` | Active/inactive status of selected host services | Fixed allowlist: Docker, Nginx, SSH and firewall units |
+| `compose_status` | Docker Compose service status | Fixed project path; no container inspection or environment output |
+| `compose_logs` | Recent bot, worker and proxy logs | Only those three services; bounded to 100 lines, output capped and common secret patterns redacted |
+
+PostgreSQL and Redis logs are excluded. The agent cannot execute arbitrary commands, read arbitrary files or environment variables, enter containers, restart services, run migrations, deploy code, change firewall rules or rotate credentials. It is not a remote-control agent.
+
+### Security and integration boundary
+
+- The dedicated account is locked and is not a member of the Docker group.
+- Its SSH key uses a forced command and disables PTY, TCP/agent/X11 forwarding.
+- The only privileged action is a root-owned argument-validating helper with one sudoers entry. It runs only fixed `docker compose ps` or bounded `docker compose logs` commands in the deployment directory.
+- The agent does not read `.env`, database passwords, webhook secrets, Telegram tokens, OpenAI keys or container environment variables.
+- No public relay or additional inbound port is created. Existing SSH access and firewall restrictions remain in force.
+
+**Installing this agent does not automatically connect ChatGPT to the VPS.** A compatible MCP client or authenticated SSH-to-MCP gateway must be configured separately to launch the forced SSH command and bridge its stdio protocol. Keep the gateway's private key on that gateway host; never commit or share it.
+
+### Install, update and remove
+
+Run these commands from the Ansible control machine after deploying the bot. Supply a dedicated gateway public key (not a human administrator key):
+
+```bash
+cd Telegram_news_bot/ansible
+
+# Validate the playbook without changing the VPS
+ansible-playbook ops-agent.yml --syntax-check
+
+# Install the restricted diagnostics account and agent
+ansible-playbook ops-agent.yml --ask-become-pass \\
+  -e '{"ops_agent_authorized_keys":["ssh-ed25519 AAAA... gateway-key-comment"]}'
+
+# Update the installed agent by reapplying the playbook
+ansible-playbook ops-agent.yml --ask-become-pass \\
+  -e '{"ops_agent_authorized_keys":["ssh-ed25519 AAAA... gateway-key-comment"]}'
+
+# Remove the account, keys, sudoers policy and installed files
+ansible-playbook ops-agent.yml --ask-become-pass -e ops_agent_state=absent
+```
+
+For the SSH stdio protocol, multiple gateway keys, verification and the complete threat model, see [Remote management: read-only VPS diagnostics agent](docs/REMOTE_MANAGEMENT.md).
+
+This first phase is diagnostics-only. Any future restart, deployment or migration capability must be implemented separately with explicit per-operation approval and audit records. No VPS is changed merely by adding this repository feature.
+
 
 ## Telegram control deck
 
