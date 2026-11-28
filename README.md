@@ -37,13 +37,16 @@ Redis-backed FSM is a prerequisite for multi-instance operation, not the complet
 ## Start
 
 1. Copy .env.example to .env.
-2. Set BOT_TOKEN, OPENAI_API_KEY, ADMIN_IDS and a strong POSTGRES_PASSWORD.
-3. Configure RSS_FEEDS as comma-separated feed URLs. MRC is enabled by default.
+2. Create the persistent PostgreSQL secret file once: `mkdir -p secrets && chmod 700 secrets && openssl rand -hex 32 > secrets/postgres_password.txt && chmod 600 secrets/postgres_password.txt`. Do not regenerate it on container restarts or ordinary redeployments.
+3. Set BOT_TOKEN, OPENAI_API_KEY and ADMIN_IDS in .env. The database password is read from the mounted secret file, not .env.
+4. Configure RSS_FEEDS as comma-separated feed URLs. MRC is enabled by default.
 4. Set PUBLISH_CHANNEL_ID for the source-language channel and PUBLISH_CHANNEL_ID_EN for the English channel. Add the bot to both channels with permission to post.
 5. Start PostgreSQL with `docker compose up -d db`.
 6. Apply schema migrations explicitly with `docker compose --profile migration run --rm migrate`.
 7. Start the bot with `docker compose up --build -d bot`.
 8. Follow logs with `docker compose logs -f bot`.
+
+The PostgreSQL password is stored in the untracked `secrets/postgres_password.txt` file and mounted as a Compose secret into PostgreSQL, the bot, worker and migration service. The same file is reused on every start; Compose does not generate or rotate it. Back it up securely alongside the database backup, and never delete or replace it while the database volume is in use. For an existing database, populate the file with the password already configured in PostgreSQL before removing the old `POSTGRES_PASSWORD` value from .env; changing the file alone does not change the database's stored password.
 
 PostgreSQL data is persisted in the postgres_data volume. The bot begins Telegram polling after required dependency checks; initial ingestion runs in the background and repeats on the configured interval. /load triggers manual ingestion and /sources shows source health. Editorial and publishing commands are restricted to configured ADMIN_IDS.
 
@@ -52,7 +55,7 @@ PostgreSQL data is persisted in the postgres_data volume. The bot begins Telegra
 Database schema changes are an explicit deployment operation; the bot container never runs Alembic automatically.
 
 1. Copy `.env.example` to `.env` and configure the required secrets and database settings.
-2. Start PostgreSQL: `docker compose up -d db`.
+2. Ensure `secrets/postgres_password.txt` exists and contains the persistent database password (see Start above). Start PostgreSQL: `docker compose up -d db`.
 3. Apply migrations as a separate deployment step: `docker compose --profile migration run --rm migrate`.
 4. Start the bot: `docker compose up --build -d bot`.
 5. Check readiness and logs: `docker compose ps` and `docker compose logs -f bot`.
@@ -75,7 +78,7 @@ For a multi-instance deployment, configure a public HTTPS origin in the untracke
 
     WEBHOOK_BASE_URL=https://bot.example.com
 
-The webhook Compose overlay creates a 256-bit random token on first start and stores it in the persistent `webhook_secret` Docker volume. Bot containers mount that volume read-only and load the token through `WEBHOOK_SECRET_TOKEN_FILE`. Leave `WEBHOOK_SECRET_TOKEN` blank to use the generated value. Existing deployments may continue setting `WEBHOOK_SECRET_TOKEN` directly; that value takes precedence over the file. Do not remove the `webhook_secret` volume during ordinary redeployments. Terminate TLS at a trusted reverse proxy/load balancer and route `/telegram/webhook` to port 8080 on the bot service. The bot binds internally to `0.0.0.0:8080`; the webhook handler verifies Telegram's `X-Telegram-Bot-Api-Secret-Token` header. Keep the bot containers private behind the proxy and restrict direct access to their webhook port.
+The webhook Compose overlay creates a 256-bit random token on first start and stores it in the persistent `webhook_secret` Docker volume. Bot containers mount that volume read-only and load the token through `WEBHOOK_SECRET_TOKEN_FILE`. The PostgreSQL password is a separate file-backed Compose secret at `secrets/postgres_password.txt`; the webhook token volume is mounted at a separate path so the two secrets do not shadow one another. Ensure the persistent PostgreSQL password file exists as described in Start above. Leave `WEBHOOK_SECRET_TOKEN` blank to use the generated value. Existing deployments may continue setting `WEBHOOK_SECRET_TOKEN` directly; that value takes precedence over the file. Do not remove the `webhook_secret` volume during ordinary redeployments. Terminate TLS at a trusted reverse proxy/load balancer and route `/telegram/webhook` to port 8080 on the bot service. The bot binds internally to `0.0.0.0:8080`; the webhook handler verifies Telegram's `X-Telegram-Bot-Api-Secret-Token` header. Keep the bot containers private behind the proxy and restrict direct access to their webhook port. Preserve both the `postgres_password.txt` file and `webhook_secret` volume across redeployments; neither secret is regenerated during ordinary startup.
 
 After PR #9 (Redis FSM), PR #10 (PostgreSQL advisory lock), and this webhook PR are merged, apply migrations once:
 
