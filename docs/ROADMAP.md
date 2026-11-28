@@ -1,49 +1,72 @@
-# Telegram News Bot 2.0 Roadmap
+# Telegram News Bot 2.0 — current roadmap
 
-## Decisions
-- Sources: MRC plus configurable RSS feeds, with adapter interfaces for future sources.
-- AI: OpenAI GPT-4 primary; bounded editorial agent with allowlisted tools; GigaChat optional extension.
-- Database: PostgreSQL from the beginning, SQLAlchemy 2.x async, Alembic.
-- Telegram: aiogram 3.x Bot API; Telethon only if user-account Telegram channel ingestion becomes necessary.
-- Runtime: Python 3.13, HTTPX, Pydantic Settings, Docker Compose.
+This page reflects the repository at the current development baseline. The original implementation plan is retained in [PHASE1_PLAN.md](PHASE1_PLAN.md) as a historical record; use [README](../README.md), [Deployment](DEPLOYMENT.md), [Configuration](CONFIGURATION.md) and [Operations](OPERATIONS.md) for current instructions.
 
-## Phase 1 — foundation
-- Separate bot, services, sources, AI and persistence packages.
-- Add typed environment settings and secret-safe configuration.
-- Preserve MRC listing endpoint, URL scheme, parser selectors, text normalization and tag transliteration.
-- Add configurable RSS feeds and a shared async HTTP client with TLS verification.
-- Add PostgreSQL tables for sources, articles, AI outputs, editorial actions, publications and admins.
-- Add Alembic initial migration and legacy SQLite importer.
-- Add GPT-4 tool-calling foundation. Its allowlisted tools validate drafts and format previews; none can publish.
-- Add admin-only /load, scheduled ingestion, Docker and CI.
-- Keep uploaded SQLite data out of Git. Migrate from a protected local backup.
+## Current architecture
 
-## Phase 2 — ingestion quality (implemented)
-- Add bounded retry and exponential backoff for transport failures, HTTP 429 and HTTP 5xx responses; honor bounded Retry-After values.
-- Add shared request spacing and configurable MRC article concurrency.
-- Track per-source health and append-only run history, including duration, attempted/fetched/failed counts and warnings.
-- Add admin-only /sources health reporting.
-- Canonicalize stored article URLs and normalize content hashes.
-- Detect cross-source duplicate candidates by canonical URL, content hash or title similarity. Candidates remain pending human review; source articles are preserved and never auto-merged or discarded.
-- Add PostgreSQL migration and CI migration verification plus parser/retry/canonicalization tests.
+- **Telegram:** aiogram 3 Bot API. Polling is the default single-instance transport; webhook is the multi-instance transport.
+- **Sources:** MRC and configurable RSS adapters, bounded HTTP retries/concurrency and per-source run history.
+- **Storage:** PostgreSQL 17, SQLAlchemy async and Alembic. Persistent PostgreSQL password file is provided through a Compose secret.
+- **AI:** OpenAI GPT-6 Luna (gpt-6-luna) is the default implemented provider. GigaChat is not implemented yet.
+- **Editorial:** structured RU draft, human moderation, independent EN translation/review and explicit publication confirmation.
+- **Scale-out:** Redis FSM, PostgreSQL advisory lock, webhook ingress and a dedicated ingestion worker.
+- **Deployment:** Docker Compose single-instance polling and multi-instance webhook overlays, including an IP-only TLS/Nginx stack.
 
-## Phase 3 — editorial AI pipeline (implemented)
-- Generate structured editorial packages with topic classification, concise summary, key points, extracted entities and important numeric facts.
-- Generate primary Telegram and compact/brief channel variants.
-- Check summary length, numeric consistency, entity grounding, variant completeness and source URL validity.
-- Persist provider/model, prompt version, validation results, tool-call traces, attempts, duration and token usage.
-- Enforce per-request and per-article completion-token budgets, input-size limits, request/run timeouts and bounded retries/tool rounds.
-- Add administrator-only /drafts and /draft commands to generate and inspect draft previews.
-- Drafts are persisted as NEEDS_REVIEW. The agent has no approval or publishing capability; automated checks are source-consistency checks, not external fact-checking.
+## Delivered capabilities
 
-## Phase 4 — moderation and publishing
-- Preview, regenerate, edit, approve and reject actions.
-- Role-based admin permissions and audit history.
-- Approved-only publishing, Telegram message IDs and idempotent retries.
+### Foundation and ingestion
+- Layered application packages for Telegram, services, sources, AI, persistence and scheduling.
+- MRC adapter preserving the source's AJAX listing and article parsing behavior.
+- Configurable RSS/Atom ingestion.
+- PostgreSQL models and Alembic migrations; idempotent legacy SQLite importer.
+- Bounded retry/backoff, request spacing and configurable fetch/persistence concurrency.
+- Per-source health and append-only ingestion run history.
+- Canonical URL/content-hash normalization and conservative duplicate-candidate detection.
+- Duplicate candidate pairs remain pending human review; no automatic article deletion, suppression or merge.
+- Duplicate-detection metrics and an isolated PostgreSQL trigram benchmark. No production pg_trgm candidate prefilter is enabled.
 
-## Phase 5 — multi-channel operations
-- Multi-channel and topic/language routing, translation and publishing windows.
-- Optional Telethon ingestion connector, isolated from the aiogram bot.
+### AI editorial and moderation
+- OpenAI tool-calling editorial agent with allowlisted local tools.
+- Structured classification, summaries, key points, entities and Telegram variants.
+- Source-consistency validation, prompt/version tracking, usage/attempt metadata and token/time budgets.
+- Draft generation never approves or publishes.
+- Button-driven control deck for incoming articles, draft generation, RU/EN review, edit, regenerate, approve, reject, preview and explicit publish confirmation.
+- Append-only moderation/publishing audit history.
+- Independent English translation and approval flow.
 
-## Phase 6 — production
-- Metrics, alerts, backups, restore tests, security checks and deployment runbooks.
+### Publishing safety
+- Publication requires an approved language-specific output and an explicit confirmation.
+- Publication reservation is stored before calling Telegram.
+- Ambiguous sends remain SENDING/UNKNOWN and are not automatically retried, reducing duplicate-publication risk.
+- Database uniqueness protects one publication reservation per article/destination.
+
+### Deployment and operations
+- Single-instance polling deployment with PostgreSQL.
+- Optional Redis FSM overlay.
+- PostgreSQL advisory-lock coordination for ingestion.
+- Webhook overlay and dedicated worker for multi-instance deployments.
+- IP-only TLS certificate generation and Nginx reverse proxy.
+- Persistent PostgreSQL, webhook-token and TLS volumes.
+- Configuration, deployment, backup/restore and troubleshooting documentation.
+
+## Current deployment recommendation
+
+Start with the single-instance polling deployment. Move to multi-instance only when required and after verifying memory, database connection budget, ingestion throughput and webhook delivery. For the multi-instance topology use Redis FSM + webhook transport + worker; never scale long polling.
+
+See [Deployment](DEPLOYMENT.md) for exact Compose commands and [Configuration](CONFIGURATION.md) for tuning.
+
+## Remaining work / explicit limitations
+
+- **GigaChat provider:** settings exist, but the provider adapter is not implemented.
+- **Telethon ingestion:** not implemented; the current sources use the Bot API only for bot interaction and MRC/RSS for news ingestion.
+- **Domain webhook proxy:** the webhook overlay expects a trusted reverse proxy on the same Docker network. The repository includes a turnkey Nginx stack for IP-only TLS.
+- **Production monitoring:** dashboards, alert routing, retention policy and restore drills still need to be configured for the chosen VPS/monitoring stack.
+- **Duplicate prefilter optimization:** pg_trgm remains benchmark-only until production-like shadow evaluation demonstrates acceptable recall against reviewed data.
+- **Capacity tuning:** choose bot/worker replicas, PostgreSQL pool sizes, HTTP concurrency and AI limits from measured VPS resource usage. Do not copy high-scale defaults blindly onto a small Droplet.
+
+## Change and release discipline
+
+- Implement substantial changes as reviewable pull requests.
+- Each PR must pass all required CI checks on its final head commit before merge.
+- Database migrations run explicitly as a deployment step, not automatically on application startup.
+- Back up PostgreSQL and preserve the matching password secret before upgrades.
