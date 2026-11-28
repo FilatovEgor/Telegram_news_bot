@@ -37,6 +37,12 @@ def _entry_fields(entry: object) -> tuple[str, str, str, datetime | None, str]:
     return raw_url, title, external_id, _entry_date(entry), _entry_content(entry)
 
 
+def _parse_entry_batch(
+    entries: list[object],
+) -> list[tuple[str, str, str, datetime | None, str]]:
+    return [_entry_fields(entry) for entry in entries]
+
+
 class RSSSource:
     kind = "rss"
 
@@ -77,10 +83,15 @@ class RSSSource:
         articles: list[SourceArticle] = []
         warnings: list[str] = []
         failed_count = 0
-        # HTML extraction is CPU work; keep it off the event loop for all entries.
-        entry_fields = await asyncio.gather(
-            *(asyncio.to_thread(_entry_fields, entry) for entry in entries)
-        )
+        # Bound thread-pool submissions: one batch per fixed-size group instead
+        # of scheduling a separate to_thread task for every feed entry.
+        batch_size = 10
+        entry_fields = []
+        for offset in range(0, len(entries), batch_size):
+            batch = entries[offset : offset + batch_size]
+            entry_fields.extend(
+                await asyncio.to_thread(_parse_entry_batch, batch)
+            )
         for raw_url, title, external_id, published_at, content in entry_fields:
             canonical_url = canonicalize_url(urljoin(self.feed_url, raw_url)) if raw_url else None
             if not canonical_url or not title:
