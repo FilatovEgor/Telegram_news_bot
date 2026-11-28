@@ -140,6 +140,7 @@ For exact commands, environment variables, firewall rules, upgrades, backups and
 
 ## Documentation map
 
+- [Ansible VPS deployment](ansible/README.md) — provision a remote Ubuntu/Debian VPS and deploy the IP-TLS webhook stack.
 - [Deployment guide](docs/DEPLOYMENT.md) — prerequisites, fresh install, existing database, single-instance, domain webhook, IP-TLS webhook, upgrades and rollback.
 - [Configuration reference](docs/CONFIGURATION.md) — every supported environment variable, defaults and practical examples.
 - [Operations runbook](docs/OPERATIONS.md) — health checks, logs, backups, restore, secret handling and troubleshooting.
