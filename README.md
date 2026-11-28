@@ -143,6 +143,102 @@ Useful Make targets: `make install`, `make lint`, `make test`, `make check`, `ma
 ## Current limitations
 
 - OpenAI is the implemented AI provider. GigaChat settings are reserved for a future adapter; selecting `AI_PROVIDER=gigachat` currently fails explicitly.
-- The included IP-only webhook stack uses a self-signed certificate and registers the public certificate with Telegram. For domain-based HTTPS, provide a trusted reverse proxy that shares the bot's Docker network.
+- The included IP-only webhook stack uses a self-signed certificate and registers the public certificate with Telegram. For a domain, terminate HTTPS with a certificate trusted by Telegram (for example, Let's Encrypt) at a reverse proxy that can reach the bot on the same Docker network. The proxy forwards `POST /telegram/webhook` to `bot:8080`; port 8080 stays private and must not be published to the internet.
+
+### Domain-based HTTPS: what “shares the bot's Docker network” means
+
+The bot listens on port **8080 inside Docker**. The domain's DNS record points to your VPS, and your reverse proxy listens publicly on **443**, terminates TLS using a publicly trusted certificate, then forwards the original webhook path to the bot over a private Docker network:
+
+```text
+Telegram
+   | HTTPS :443 (bot.example.com; trusted certificate)
+   v
+Reverse proxy (Nginx / Traefik / Caddy)
+   | private Docker network: http://bot:8080
+   v
+Telegram News Bot (/telegram/webhook)
+```
+
+“Shares the Docker network” means the proxy container and bot container are attached to at least one common Docker network. On that network, the proxy can resolve the Compose service name **bot** and connect to port **8080**. The proxy does not need the bot's host port published. Do not use `localhost:8080` from the proxy container: that points back to the proxy container itself.
+
+**Example: Nginx in the same Compose project**
+
+This is a minimal single-bot example. Add a proxy service in a Compose override file that is used together with the bot's webhook overlays. Because both services use the same Compose project, they join its default network automatically.
+
+Set the domain and webhook options in `.env`:
+
+```dotenv
+WEBHOOK_BASE_URL=https://bot.example.com
+WEBHOOK_SECRET_TOKEN=
+DROP_PENDING_UPDATES=false
+```
+
+Point the domain's **A record** at the VPS public IPv4 (and configure an AAAA record only if IPv6 is actually working). Obtain a trusted certificate for `bot.example.com` on the host, for example with Certbot. Then create `docker-compose.domain-proxy.yml`:
+
+```yaml
+services:
+  proxy:
+    image: nginx:alpine
+    restart: unless-stopped
+    ports:
+      - "443:443"
+    volumes:
+      - ./deploy/domain-proxy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - /etc/letsencrypt/live/bot.example.com/fullchain.pem:/etc/nginx/certs/fullchain.pem:ro
+      - /etc/letsencrypt/live/bot.example.com/privkey.pem:/etc/nginx/certs/privkey.pem:ro
+    networks:
+      - default
+```
+
+Create `deploy/domain-proxy/nginx.conf`:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name bot.example.com;
+
+    ssl_certificate     /etc/nginx/certs/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/privkey.pem;
+
+    location = /telegram/webhook {
+        proxy_pass http://bot:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Telegram-Bot-Api-Secret-Token $http_x_telegram_bot_api_secret_token;
+    }
+
+    location / {
+        return 404;
+    }
+}
+```
+
+The proxy forwards Telegram's secret-token header unchanged; the bot validates it. Keep the webhook secret in the persistent `webhook_secret` volume (leave `WEBHOOK_SECRET_TOKEN` blank to let the stack generate it). The example mounts the host's certificate files read-only; ensure the proxy container can read them and recreate/reload the proxy after certificate renewal.
+
+Run migrations once, then start the webhook stack and proxy using the **same Compose project and file list**:
+
+```bash
+docker compose up -d db
+docker compose --profile migration run --rm migrate
+
+docker compose \\
+  -f docker-compose.yml \\
+  -f docker-compose.redis.yml \\
+  -f docker-compose.webhook.yml \\
+  -f docker-compose.worker.yml \\
+  -f docker-compose.domain-proxy.yml \\
+  up --build -d --scale bot=1 --scale worker=1
+```
+
+For this example, only the proxy publishes port **443**. Do not publish bot port **8080**, PostgreSQL **5432**, or Redis **6379**. Open inbound TCP 443 in both the cloud and host firewalls; keep SSH restricted to your administration IP.
+
+**If your proxy runs in a separate Compose project or container:** create a user-defined external network once (for example, `docker network create bot-edge`), attach the bot service to it with a Compose override, and attach the proxy service to that same external network. The proxy must then target `http://bot:8080` (or the configured bot service/network alias). Merely running the proxy on the same VPS is not enough; containers on separate, unconnected networks cannot resolve or reach one another by Compose service name.
+
+**Scaling note:** the Nginx example above is intentionally for one bot container. If you set `--scale bot=3`, use a reverse proxy/load balancer with Docker-aware service discovery or explicitly configured dynamic upstream discovery so it distributes requests across all bot replicas. A static `proxy_pass`/upstream resolved only when Nginx starts may keep targeting one replica. Keep the proxy's backend connection private and preserve the webhook path and secret-token header.
+
+For the complete multi-instance command and the included IP-only TLS alternative, see the [deployment guide](docs/DEPLOYMENT.md#7-multi-instance-deployment-with-a-domain).
 - PostgreSQL advisory locks serialize ingestion work; they do not make long polling safe to scale.
 - A Telegram send and a PostgreSQL commit cannot form one atomic transaction. SENDING/UNKNOWN publication states are deliberately conservative and require an operator to check the destination channel before intervention.
