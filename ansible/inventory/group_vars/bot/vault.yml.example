@@ -1,0 +1,19 @@
+# Copy to vault.yml, replace every value, then encrypt it:
+# ansible-vault encrypt inventory/group_vars/bot/vault.yml
+telegram_bot_token: "REPLACE_WITH_BOTFATHER_TOKEN"
+openai_api_key: "REPLACE_WITH_OPENAI_API_KEY"
+admin_ids: "123456789"
+publish_channel_id: "-1001234567890"
+publish_channel_id_en: ""
+moderation_chat_id: ""
+
+# Public IPv4 assigned to the Droplet (required by the IP-TLS Compose overlay).
+webhook_public_ip: "203.0.113.10"
+
+# Restrict SSH to your current public IP/CIDR. Do not leave this as a placeholder.
+ssh_allowed_cidr: "198.51.100.25/32"
+
+# Optional for an existing PostgreSQL data volume only: set the database's
+# CURRENT password here. If omitted on a fresh install, Ansible generates it
+# once and stores it in the remote secrets directory.
+# postgres_password: "CURRENT_DATABASE_PASSWORD"
