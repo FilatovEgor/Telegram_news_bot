@@ -1,0 +1,281 @@
+---
+- name: Deploy Telegram News Bot on a fresh Ubuntu/Debian VPS
+  hosts: bot
+  become: true
+  gather_facts: true
+
+  vars:
+    bot_repository: "https://github.com/FilatovEgor/Telegram_news_bot.git"
+    bot_git_version: "develop"
+    bot_deploy_dir: "/opt/telegram-news-bot"
+    bot_replicas: 1
+    docker_repo_distribution: "{{ 'ubuntu' if ansible_distribution == 'Ubuntu' else 'debian' }}"
+    compose_argv:
+      - docker
+      - compose
+      - -f
+      - docker-compose.yml
+      - -f
+      - docker-compose.redis.yml
+      - -f
+      - docker-compose.webhook.yml
+      - -f
+      - docker-compose.worker.yml
+      - -f
+      - docker-compose.ip-tls.yml
+
+  pre_tasks:
+    - name: Require a supported Linux distribution
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution in ['Ubuntu', 'Debian']
+        fail_msg: "This playbook supports Ubuntu and Debian only."
+
+    - name: Validate deployment and firewall variables
+      ansible.builtin.assert:
+        that:
+          - telegram_bot_token is defined and telegram_bot_token | length > 10
+          - openai_api_key is defined and openai_api_key | length > 10
+          - admin_ids is defined and admin_ids | length > 0
+          - publish_channel_id is defined and publish_channel_id | length > 0
+          - webhook_public_ip is defined and webhook_public_ip is match('^[0-9]{1,3}(\\.[0-9]{1,3}){3}$')
+          - ssh_allowed_cidr is defined and ssh_allowed_cidr is match('^[0-9a-fA-F:.]+/[0-9]{1,3}$')
+          - "'REPLACE_' not in telegram_bot_token"
+          - "'REPLACE_' not in openai_api_key"
+        fail_msg: >-
+          Configure the encrypted inventory/group_vars/bot/vault.yml first.
+          Set the Droplet IPv4 and your SSH source CIDR; do not use example values.
+
+  tasks:
+    - name: Install host prerequisites
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - curl
+          - git
+          - gnupg
+          - openssl
+          - ufw
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Ensure Docker apt keyring directory exists
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Download Docker's official repository signing key
+      ansible.builtin.get_url:
+        url: "https://download.docker.com/linux/{{ docker_repo_distribution }}/gpg"
+        dest: /etc/apt/keyrings/docker.asc
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Detect Debian package architecture
+      ansible.builtin.command: dpkg --print-architecture
+      register: docker_architecture
+      changed_when: false
+
+    - name: Configure the official Docker apt repository
+      ansible.builtin.apt_repository:
+        repo: >-
+          deb [arch={{ docker_architecture.stdout }}
+          signed-by=/etc/apt/keyrings/docker.asc]
+          https://download.docker.com/linux/{{ docker_repo_distribution }}
+          {{ ansible_distribution_release }} stable
+        filename: docker
+        state: present
+        update_cache: true
+
+    - name: Install Docker Engine and Compose plugin
+      ansible.builtin.apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        state: present
+        update_cache: true
+
+    - name: Enable and start Docker
+      ansible.builtin.systemd:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: Set safe UFW defaults
+      ansible.builtin.command: "{{ item }}"
+      loop:
+        - ufw default deny incoming
+        - ufw default allow outgoing
+      changed_when: false
+
+    - name: Allow SSH only from the configured administrator CIDR
+      ansible.builtin.command:
+        argv:
+          - ufw
+          - allow
+          - from
+          - "{{ ssh_allowed_cidr }}"
+          - to
+          - any
+          - port
+          - "{{ ansible_port | default(22) | string }}"
+          - proto
+          - tcp
+      register: ufw_ssh
+      changed_when: "'Skipping adding existing rule' not in ufw_ssh.stdout"
+
+    - name: Allow the HTTPS webhook reverse proxy
+      ansible.builtin.command: ufw allow 443/tcp
+      register: ufw_https
+      changed_when: "'Skipping adding existing rule' not in ufw_https.stdout"
+
+    - name: Enable UFW
+      ansible.builtin.command: ufw --force enable
+      register: ufw_enable
+      changed_when: "'Firewall is active' not in ufw_enable.stdout"
+
+    - name: Create the application directory
+      ansible.builtin.file:
+        path: "{{ bot_deploy_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Checkout the requested bot version
+      ansible.builtin.git:
+        repo: "{{ bot_repository }}"
+        dest: "{{ bot_deploy_dir }}"
+        version: "{{ bot_git_version }}"
+        update: true
+        force: false
+
+    - name: Create the persistent secrets directory
+      ansible.builtin.file:
+        path: "{{ bot_deploy_dir }}/secrets"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Check whether the PostgreSQL password secret already exists
+      ansible.builtin.stat:
+        path: "{{ bot_deploy_dir }}/secrets/postgres_password.txt"
+      register: postgres_secret_stat
+
+    - name: Install supplied existing-database password without replacing an existing secret
+      ansible.builtin.copy:
+        content: "{{ postgres_password }}\n"
+        dest: "{{ bot_deploy_dir }}/secrets/postgres_password.txt"
+        owner: root
+        group: root
+        mode: "0644"
+        force: false
+      when:
+        - not postgres_secret_stat.stat.exists
+        - postgres_password is defined
+      no_log: true
+
+    - name: Generate a persistent PostgreSQL password once on a fresh install
+      ansible.builtin.command:
+        argv:
+          - /bin/sh
+          - -c
+          - "umask 077; openssl rand -hex 32 > {{ bot_deploy_dir }}/secrets/postgres_password.txt; chmod 0644 {{ bot_deploy_dir }}/secrets/postgres_password.txt"
+        creates: "{{ bot_deploy_dir }}/secrets/postgres_password.txt"
+      when:
+        - not postgres_secret_stat.stat.exists
+        - postgres_password is not defined
+      no_log: true
+
+    - name: Enforce PostgreSQL secret ownership and container-readable mode
+      ansible.builtin.file:
+        path: "{{ bot_deploy_dir }}/secrets/postgres_password.txt"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Render protected application environment file
+      ansible.builtin.template:
+        src: templates/.env.j2
+        dest: "{{ bot_deploy_dir }}/.env"
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+
+    - name: Validate the complete Compose configuration
+      ansible.builtin.command:
+        argv: "{{ compose_argv + ['config', '-q'] }}"
+      args:
+        chdir: "{{ bot_deploy_dir }}"
+      changed_when: false
+
+    - name: Start PostgreSQL and Redis
+      ansible.builtin.command:
+        argv: "{{ compose_argv + ['up', '-d', 'db', 'redis'] }}"
+      args:
+        chdir: "{{ bot_deploy_dir }}"
+
+    - name: Wait for PostgreSQL to accept connections
+      ansible.builtin.command:
+        argv: "{{ compose_argv + ['exec', '-T', 'db', 'pg_isready', '-U', 'newsbot', '-d', 'newsbot'] }}"
+      args:
+        chdir: "{{ bot_deploy_dir }}"
+      register: postgres_ready
+      changed_when: false
+      retries: 30
+      delay: 2
+      until: postgres_ready.rc == 0
+
+    - name: Apply database migrations before starting the application
+      ansible.builtin.command:
+        argv: "{{ compose_argv + ['--profile', 'migration', 'run', '--rm', 'migrate'] }}"
+      args:
+        chdir: "{{ bot_deploy_dir }}"
+
+    - name: Build and start the webhook bot stack
+      ansible.builtin.command:
+        argv: "{{ compose_argv + ['up', '--build', '-d', '--scale', 'bot=' ~ (bot_replicas | string), '--scale', 'worker=1'] }}"
+      args:
+        chdir: "{{ bot_deploy_dir }}"
+
+    - name: Wait for the HTTPS reverse proxy health endpoint
+      ansible.builtin.command:
+        argv: "{{ compose_argv + ['exec', '-T', 'proxy', 'wget', '--no-check-certificate', '-q', '-O', '/dev/null', 'https://127.0.0.1/healthz'] }}"
+      args:
+        chdir: "{{ bot_deploy_dir }}"
+      register: proxy_health
+      changed_when: false
+      retries: 20
+      delay: 3
+      until: proxy_health.rc == 0
+
+    - name: Show running Compose services
+      ansible.builtin.command:
+        argv: "{{ compose_argv + ['ps'] }}"
+      args:
+        chdir: "{{ bot_deploy_dir }}"
+      register: compose_status
+      changed_when: false
+
+    - name: Print service status
+      ansible.builtin.debug:
+        var: compose_status.stdout_lines
+
+  post_tasks:
+    - name: Remind operator to configure the DigitalOcean Cloud Firewall
+      ansible.builtin.debug:
+        msg:
+          - "Host UFW allows SSH from {{ ssh_allowed_cidr }} and HTTPS 443."
+          - "Also configure the DigitalOcean Cloud Firewall: allow SSH from the same CIDR and TCP 443 from the internet."
+          - "Do not expose TCP 8080, 5432 or 6379. The Compose stack publishes only proxy TCP 443."
+          - "The PostgreSQL password file is persistent; do not regenerate it on redeploy."
