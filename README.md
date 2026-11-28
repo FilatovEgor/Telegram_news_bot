@@ -40,11 +40,11 @@ Redis-backed FSM is a prerequisite for multi-instance operation, not the complet
 2. Create the persistent PostgreSQL secret file once: `mkdir -p secrets && chmod 700 secrets && openssl rand -hex 32 > secrets/postgres_password.txt && chmod 600 secrets/postgres_password.txt`. Do not regenerate it on container restarts or ordinary redeployments.
 3. Set BOT_TOKEN, OPENAI_API_KEY and ADMIN_IDS in .env. The database password is read from the mounted secret file, not .env.
 4. Configure RSS_FEEDS as comma-separated feed URLs. MRC is enabled by default.
-4. Set PUBLISH_CHANNEL_ID for the source-language channel and PUBLISH_CHANNEL_ID_EN for the English channel. Add the bot to both channels with permission to post.
-5. Start PostgreSQL with `docker compose up -d db`.
-6. Apply schema migrations explicitly with `docker compose --profile migration run --rm migrate`.
-7. Start the bot with `docker compose up --build -d bot`.
-8. Follow logs with `docker compose logs -f bot`.
+5. Set PUBLISH_CHANNEL_ID for the source-language channel and PUBLISH_CHANNEL_ID_EN for the English channel. Add the bot to both channels with permission to post.
+6. Start PostgreSQL with `docker compose up -d db`.
+7. Apply schema migrations explicitly with `docker compose --profile migration run --rm migrate`.
+8. Start the bot with `docker compose up --build -d bot`.
+9. Follow logs with `docker compose logs -f bot`.
 
 The PostgreSQL password is stored in the untracked `secrets/postgres_password.txt` file and mounted as a Compose secret into PostgreSQL, the bot, worker and migration service. The same file is reused on every start; Compose does not generate or rotate it. Back it up securely alongside the database backup, and never delete or replace it while the database volume is in use. For an existing database, populate the file with the password already configured in PostgreSQL before removing the old `POSTGRES_PASSWORD` value from .env; changing the file alone does not change the database's stored password.
 
