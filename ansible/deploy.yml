@@ -38,7 +38,7 @@
           - openai_api_key is defined and openai_api_key | length > 10
           - admin_ids is defined and admin_ids | length > 0
           - publish_channel_id is defined and publish_channel_id | length > 0
-          - webhook_public_ip is defined and webhook_public_ip is match('^[0-9]{1,3}(\\.[0-9]{1,3}){3}$')
+          - webhook_public_ip is defined and webhook_public_ip is match('^[0-9]{1,3}(\.[0-9]{1,3}){3}$')
           - ssh_allowed_cidr is defined and ssh_allowed_cidr is match('^[0-9a-fA-F:.]+/[0-9]{1,3}$')
           - "'REPLACE_' not in telegram_bot_token"
           - "'REPLACE_' not in openai_api_key"
