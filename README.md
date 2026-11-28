@@ -25,7 +25,7 @@ openssl rand -hex 32 > secrets/postgres_password.txt
 chmod 644 secrets/postgres_password.txt
 ~~~
 
-The `secrets` directory is private to its owner; the file is readable inside the application container, which runs as a non-root user. Docker Compose file-backed secrets use a read-only bind mount; file-source `uid`, `gid` and `mode` remapping is not supported by Compose. Do not change the file to mode 600 unless the container's user/group access has been deliberately configured and tested. See [secret permissions and lifecycle](docs/DEPLOYMENT.md#postgresql-password-secret).
+The `secrets` directory is private to its owner; the file is readable inside the application container, which runs as a non-root user. Docker Compose file-backed secrets use a read-only bind mount; file-source `uid`, `gid` and `mode` remapping is not supported by Compose. Do not change the file to mode 600 unless the container's user/group access has been deliberately configured and tested. See [secret permissions and lifecycle](docs/DEPLOYMENT.md#4-create-the-persistent-postgresql-password-secret).
 
 3. Edit `.env`: set `BOT_TOKEN`, `OPENAI_API_KEY`, `ADMIN_IDS`, and the channel IDs. Do not put the PostgreSQL password in `.env`.
 4. Validate the Compose files and required secret path:
@@ -111,7 +111,7 @@ Typical editorial sequence:
 5. Preview the exact post and explicitly confirm publication to the RU channel.
 6. If needed, create an EN translation, review it independently, approve it and explicitly confirm EN publication.
 
-The AI cannot approve or publish. Slash commands remain available as an administrative fallback; see the moderation and publishing sections in the deployment/configuration guides.
+The AI cannot approve or publish. Slash commands remain available as an administrative fallback; see the [Operations runbook](docs/OPERATIONS.md#2-editorial-operations).
 
 ## Development
 
