@@ -1,4 +1,6 @@
 import asyncio
+import logging
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -8,6 +10,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.models import Article, ArticleDuplicate
 from app.sources.urls import normalize_title, normalized_title_similarity
+
+logger = logging.getLogger(__name__)
 
 _DUPLICATE_INSERT_BATCH_SIZE = 500
 
@@ -67,12 +71,15 @@ async def record_duplicate_candidates_for_articles(
     similarity_threshold: float = 0.92,
     candidate_limit: int = 300,
 ) -> int:
-    """Compare one bounded candidate set, pre-normalizing titles and offloading CPU work."""
+    """Compare one bounded candidate set and log timings without article content."""
     if not articles:
         return 0
 
+    total_started = time.perf_counter()
     source_ids = {article.source_id for article in articles}
     cutoff = datetime.now(UTC) - timedelta(days=lookback_days)
+
+    query_started = time.perf_counter()
     result = await session.scalars(
         select(Article)
         .where(
@@ -83,13 +90,18 @@ async def record_duplicate_candidates_for_articles(
         .limit(candidate_limit)
     )
     candidates = list(result)
+    candidate_query_ms = (time.perf_counter() - query_started) * 1000
+
+    comparison_started = time.perf_counter()
     rows = await asyncio.to_thread(
         _build_duplicate_rows,
         articles,
         candidates,
         similarity_threshold=similarity_threshold,
     )
+    comparison_ms = (time.perf_counter() - comparison_started) * 1000
 
+    insert_started = time.perf_counter()
     created = 0
     for offset in range(0, len(rows), _DUPLICATE_INSERT_BATCH_SIZE):
         statement = (
@@ -100,6 +112,26 @@ async def record_duplicate_candidates_for_articles(
         )
         inserted = await session.scalars(statement)
         created += len(inserted.all())
+    insert_ms = (time.perf_counter() - insert_started) * 1000
+
+    logger.info(
+        "Duplicate detection completed incoming_articles=%d candidates=%d "
+        "candidate_comparisons=%d matched_pairs=%d inserted_pairs=%d "
+        "candidate_query_ms=%.3f comparison_ms=%.3f insert_ms=%.3f total_ms=%.3f "
+        "lookback_days=%d candidate_limit=%d similarity_threshold=%.3f",
+        len(articles),
+        len(candidates),
+        len(articles) * len(candidates),
+        len(rows),
+        created,
+        candidate_query_ms,
+        comparison_ms,
+        insert_ms,
+        (time.perf_counter() - total_started) * 1000,
+        lookback_days,
+        candidate_limit,
+        similarity_threshold,
+    )
     return created
 
 
