@@ -45,7 +45,11 @@ class MRCSource:
     async def _fetch_article(self, url: str) -> SourceArticle:
         async with self._semaphore:
             response = await self._get(url)
-            return parse_article_html(response.text, str(response.url))
+            return await asyncio.to_thread(
+                parse_article_html,
+                response.text,
+                str(response.url),
+            )
 
     async def fetch_latest(self, limit: int = 50) -> SourceFetchResult:
         response = await self._get(self._listing_url)

@@ -2,6 +2,7 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
 from app.config import Settings
 from app.database.models import SourceRun
@@ -133,3 +134,93 @@ async def test_ingestion_persists_bounded_chunks_and_aggregates_source_run(monke
     assert run_rows[0].created_count == 5
     assert run_rows[0].duplicate_count == 3
     assert run_rows[0].status == "SUCCESS"
+
+
+@pytest.mark.asyncio
+async def test_ingestion_persists_sources_concurrently_with_configured_limit(monkeypatch):
+    active = 0
+    peak_active = 0
+    source_rows = {}
+
+    async def get_source(_session, key, *_args, **_kwargs):
+        row = source_rows.setdefault(
+            key,
+            SimpleNamespace(
+                id=uuid.uuid4(),
+                consecutive_failures=0,
+                last_success_at=None,
+                last_status=None,
+                last_attempt_at=None,
+                last_duration_ms=None,
+                last_fetched_count=0,
+                last_error=None,
+            ),
+        )
+        return row
+
+    async def save_chunk(_session, source, chunk):
+        nonlocal active, peak_active
+        active += 1
+        peak_active = max(peak_active, active)
+        try:
+            import asyncio
+            await asyncio.sleep(0.02)
+            return [
+                SimpleNamespace(id=uuid.uuid4(), source_id=source.id)
+                for _ in chunk
+            ]
+        finally:
+            active -= 1
+
+    async def record_duplicates(_session, _articles, **_kwargs):
+        return 0
+
+    monkeypatch.setattr(ingestion_module, "get_or_create_source", get_source)
+    monkeypatch.setattr(ingestion_module, "save_discovered_articles", save_chunk)
+    monkeypatch.setattr(
+        ingestion_module,
+        "record_duplicate_candidates_for_articles",
+        record_duplicates,
+    )
+
+    sources = []
+    for index in range(5):
+        sources.append(
+            _FakeSource([
+                SourceArticle(
+                    source_key=f"source-{index}",
+                    external_id="item",
+                    url=f"https://example.com/{index}",
+                    title=f"Article {index}",
+                    content="body",
+                )
+            ])
+        )
+        sources[-1].key = f"source-{index}"
+        sources[-1].name = f"Source {index}"
+
+    service = IngestionService(
+        sources,
+        _FakeSessionFactory(),
+        Settings(
+            database_url="postgresql+asyncpg://user:pass@localhost/news",
+            source_persist_concurrency=2,
+        ),
+    )
+    result = await service.ingest()
+
+    assert peak_active == 2
+    assert result.sources_checked == 5
+    assert result.discovered == 5
+    assert result.created == 5
+    assert result.failures == 0
+
+
+def test_source_persist_concurrency_defaults_and_validation():
+    settings = Settings(database_url="postgresql+asyncpg://user:pass@localhost/news")
+    assert settings.source_persist_concurrency == 2
+    with pytest.raises(ValidationError):
+        Settings(
+            database_url="postgresql+asyncpg://user:pass@localhost/news",
+            source_persist_concurrency=0,
+        )

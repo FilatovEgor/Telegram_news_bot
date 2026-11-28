@@ -72,4 +72,4 @@ async def test_rss_content_cleanup_uses_worker_thread(monkeypatch):
     result = await source.fetch_latest(limit=10)
 
     assert result.fetched_count == 1
-    assert "_entry_fields" in calls
+    assert "_parse_entry_batch" in calls
