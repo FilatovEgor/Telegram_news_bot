@@ -141,6 +141,7 @@ For exact commands, environment variables, firewall rules, upgrades, backups and
 ## Documentation map
 
 - [Ansible VPS deployment](ansible/README.md) — provision Ubuntu, Debian or Rocky Linux and deploy the IP-TLS webhook stack.
+- [Read-only VPS diagnostics agent](docs/REMOTE_MANAGEMENT.md) — install and operate the restricted SSH/MCP diagnostics process.
 - [Deployment guide](docs/DEPLOYMENT.md) — prerequisites, fresh install, existing database, single-instance, domain webhook, IP-TLS webhook, upgrades and rollback.
 - [Configuration reference](docs/CONFIGURATION.md) — every supported environment variable, defaults and practical examples.
 - [Operations runbook](docs/OPERATIONS.md) — health checks, logs, backups, restore, secret handling and troubleshooting.
@@ -292,6 +293,80 @@ Keep provider-console access available while applying the restriction so you can
 The default is **one bot replica + one ingestion worker**. Increase replicas only after measuring memory and load; the VPS still needs capacity for PostgreSQL, Redis, Nginx, the bot and worker.
 
 For the full walkthrough, including Rocky Linux SELinux behavior, exact service checks, logs, updates and troubleshooting, see the [Ansible deployment guide](ansible/README.md). For backups and recovery, see [Operations](docs/OPERATIONS.md).
+
+## Read-only remote VPS diagnostics agent
+
+The optional `ops_agent` provides a narrowly scoped diagnostics interface for an already deployed VPS. It runs on demand over the existing SSH connection as a dedicated locked `ops-agent` account. It is not a daemon, does not open another network port and does not provide a general-purpose remote shell.
+
+### Architecture
+
+```text
+MCP client / ChatGPT
+        |
+        | separately configured authenticated SSH-to-MCP bridge
+        v
+Dedicated SSH key (forced command; no shell, PTY or forwarding)
+        |
+        | existing SSH :22, restricted by firewall
+        v
+VPS: ops-agent -> ops-agent-mcp
+        |                    |
+        | read-only host     | one narrowly scoped sudo helper
+        | diagnostics        v
+        |              root-owned Docker helper
+        |                    |
+        v                    v
+   /proc, disk,       fixed Compose project:
+   systemd            /opt/telegram-news-bot
+```
+
+### Available diagnostics
+
+| MCP tool | What it reports | Guardrails |
+|---|---|---|
+| `host_summary` | Hostname, uptime, load, memory and root filesystem usage | No process list, network addresses, mounts or environment |
+| `service_status` | Active/inactive status of selected host services | Fixed allowlist: Docker, Nginx, SSH and firewall units |
+| `compose_status` | Docker Compose service status | Fixed project path; no container inspection or environment output |
+| `compose_logs` | Recent bot, worker and proxy logs | Only those three services; bounded to 100 lines, output capped and common secret patterns redacted |
+
+PostgreSQL and Redis logs are excluded. The agent cannot execute arbitrary commands, read arbitrary files or environment variables, enter containers, restart services, run migrations, deploy code, change firewall rules or rotate credentials. It is not a remote-control agent.
+
+### Security and integration boundary
+
+- The dedicated account is locked and is not a member of the Docker group.
+- Its SSH key uses a forced command and disables PTY, TCP/agent/X11 forwarding.
+- The only privileged action is a root-owned argument-validating helper with one sudoers entry. It runs only fixed `docker compose ps` or bounded `docker compose logs` commands in the deployment directory.
+- The agent does not read `.env`, database passwords, webhook secrets, Telegram tokens, OpenAI keys or container environment variables.
+- No public relay or additional inbound port is created. Existing SSH access and firewall restrictions remain in force.
+
+**Installing this agent does not automatically connect ChatGPT to the VPS.** A compatible MCP client or authenticated SSH-to-MCP gateway must be configured separately to launch the forced SSH command and bridge its stdio protocol. Keep the gateway's private key on that gateway host; never commit or share it.
+
+### Install, update and remove
+
+Run these commands from the Ansible control machine after deploying the bot. Supply a dedicated gateway public key (not a human administrator key):
+
+```bash
+cd Telegram_news_bot/ansible
+
+# Validate the playbook without changing the VPS
+ansible-playbook ops-agent.yml --syntax-check
+
+# Install the restricted diagnostics account and agent
+ansible-playbook ops-agent.yml --ask-become-pass \\
+  -e '{"ops_agent_authorized_keys":["ssh-ed25519 AAAA... gateway-key-comment"]}'
+
+# Update the installed agent by reapplying the playbook
+ansible-playbook ops-agent.yml --ask-become-pass \\
+  -e '{"ops_agent_authorized_keys":["ssh-ed25519 AAAA... gateway-key-comment"]}'
+
+# Remove the account, keys, sudoers policy and installed files
+ansible-playbook ops-agent.yml --ask-become-pass -e ops_agent_state=absent
+```
+
+For the SSH stdio protocol, multiple gateway keys, verification and the complete threat model, see [Remote management: read-only VPS diagnostics agent](docs/REMOTE_MANAGEMENT.md).
+
+This first phase is diagnostics-only. Any future restart, deployment or migration capability must be implemented separately with explicit per-operation approval and audit records. No VPS is changed merely by adding this repository feature.
+
 
 ## Telegram control deck
 
